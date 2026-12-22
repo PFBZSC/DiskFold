@@ -1,0 +1,542 @@
+import { Ink, Glyph, Icon, ItemIcon, Label, Action, TailPath } from "controls.slint";
+import { Item, Drive, FileList, StartPage } from "browser.slint";
+export { Item, Drive }
+
+export struct Block {
+    id: int, name: string, size: string, folder: bool, expanded: bool, can-expand: bool,
+    grouped: int, offset: int, path: string,
+    left: length, top: length, w: length, h: length, fill: color, ink: color,
+}
+
+export component AppWindow inherits Window {
+    title: "DiskFold";
+    icon: @image-url("mark.svg");
+    no-frame: true;
+    resize-border-width: root.maximized ? 0px : 5px;
+    preferred-width: 1190px; preferred-height: 730px; min-width: 900px; min-height: 550px;
+    default-font-family: "Microsoft YaHei UI";
+    background: Ink.base;
+    in property <[Drive]> drives;
+    in property <string> scan-root;
+    in property <string> progress-text;
+    in property <bool> can-forward;
+    in property <int> directory;
+    in-out property <bool> dark <=> Ink.dark;
+    private property <bool> sidebar: true;
+    private property <bool> confirming;
+    private property <bool> about;
+    in property <string> version;
+    private property <bool> menu;
+    private property <length> pointer-x;
+    private property <length> pointer-y;
+    out property <bool> tooltip: root.warm && root.tip-index >= 0 && surface.has-hover
+        && !root.menu && !root.confirming && !root.listing && root.hovered != "";
+    private property <string> tip-title;
+    private property <string> tip-detail;
+    private property <int> tip-index: -1;
+    private property <int> tip-revision;
+    private property <bool> zooming;
+    private property <length> from-x;
+    private property <length> from-y;
+    private property <float> from-w;
+    private property <float> from-h;
+    private property <duration> zoom-start;
+    private property <float> remaining: zooming ? max(0, 1 - (animation-tick() - zoom-start) / 210ms) : 0;
+    private property <float> zoom: 1 - remaining * remaining;
+    private property <bool> welcome: !root.ready && !root.busy;
+    private property <bool> listing: root.show-list;
+    changed busy => { if root.busy { root.dismiss(); } }
+    changed dark => { root.resize-map(); }
+    callback save-theme(bool);
+    callback toggle(int);
+    callback sort(int);
+    in property <int> sort-column: 2;
+    in property <bool> descending: true;
+    private property <[length]> column-widths: [0px,0px,0px,0px,0px,0px,0px,0px];
+    callback expand(int);
+    callback external(string, int);
+    private property <int> menu-id;
+    callback hit-test(length, length) -> int;
+    private property <Block> pending;
+    private property <bool> armed;
+    private property <length> last-x;
+    private property <length> last-y;
+    private property <duration> pressed-at;
+    private property <bool> warm;
+    private property <length> toolbar-side: root.width < 1020px ? 255px : 296px;
+    function clear-tip() {
+        root.tip-index = -1;
+        root.hovered = "";
+        if !surface.has-hover { hint.stop(); root.warm = false; }
+    }
+    function dismiss() {
+        root.about = false;
+        root.menu = false;
+        root.confirming = false;
+        root.clear-tip();
+        root.armed = false;
+    }
+    function context(id: int, px: length, py: length) {
+        root.dismiss();
+        shortcuts.focus();
+        root.menu-id = id;
+        root.pointer-x = px;
+        root.pointer-y = py;
+        root.menu = true;
+    }
+    function toggle-panel() { root.sidebar = !root.sidebar; root.dismiss(); }
+    function toggle-theme() {
+        root.dark = !root.dark;
+        root.dismiss();
+        root.save-theme(root.dark);
+    }
+    hint := Timer { running: false; interval: 280ms; triggered => {
+        self.stop();
+        if surface.has-hover { root.warm = true; }
+    } }
+    function enter-block(b: Block) {
+        if b.folder {
+            root.from-x = b.left; root.from-y = b.top;
+            root.from-w = b.w / canvas.width; root.from-h = b.h / canvas.height;
+            root.zoom-start = animation-tick();
+            root.zooming = true;
+            motion.start();
+        }
+        root.open(b.id);
+    }
+    motion := Timer { running: false; interval: 215ms; triggered => { self.stop(); root.zooming = false; surface.track-tip(); } }
+    in property <bool> busy;
+    in property <bool> failed;
+    in property <bool> ready;
+    in property <bool> can-up;
+    in property <bool> can-back;
+    in property <bool> tree-mode;
+    in property <bool> show-list;
+    in property <int> levels: 3;
+    in property <int> selected: -1;
+    in property <bool> can-enter;
+    in property <string> current-path;
+    in property <string> current-title;
+    in property <string> summary;
+    in property <string> status;
+    in-out property <string> hovered;
+    in property <string> selection;
+    in property <string> selection-path;
+    in property <string> selection-size;
+    in property <string> selection-info;
+    in property <string> table-title;
+    in property <[Block]> blocks;
+    in property <int> revision;
+    changed revision => { surface.track-tip(); }
+    in property <[Item]> rows;
+    in property <[Item]> results;
+    in-out property <string> query;
+    out property <length> canvas-width: canvas.width;
+    out property <length> canvas-height: canvas.height;
+    callback dispatch(string);
+    callback scan-path(string);
+    callback pick(int);
+    callback open(int);
+    callback hover(int);
+    callback search(string);
+    callback group(int,int);
+    callback resize-map();
+    changed canvas-width => { root.resize-map(); }
+    changed canvas-height => { root.resize-map(); }
+    private property <length> side: !root.sidebar || root.welcome ? 0px : root.toolbar-side;
+    forward-focus: shortcuts;
+    changed current-path => {
+        // A tiny folder opens on the first click. Keep its second click
+        // from selecting a child in the newly zoomed view.
+        if root.armed && root.pending.folder && root.pending.id == root.directory {
+            root.clear-tip();
+        } else { root.dismiss(); }
+        if !address.has-focus { address.text = root.current-path; }
+    }
+
+    function edit-address() {
+        root.dismiss();
+        address.focus();
+        address.select-all();
+    }
+
+    function command(action: string) {
+        if address.has-focus || search-input.has-focus { shortcuts.focus(); }
+        root.dismiss();
+        if action == "about" {
+            root.about = true;
+        } else if action == "scan" && !root.busy {
+            if root.ready { root.confirming = true; }
+        } else { root.dispatch(action); }
+    }
+
+    shortcuts := FocusScope {
+        capture-key-pressed(event) => {
+            if root.about {
+                if event.text == Key.Escape || event.text == Key.Return { root.dismiss(); }
+                return accept;
+            }
+            if root.confirming {
+                if event.text == Key.Escape { root.confirming = false; }
+                if event.text == Key.Return { root.command("refresh"); }
+                return accept;
+            }
+            if root.menu { root.menu = false; return accept; }
+            if event.text == Key.F1 { root.command("about"); return accept; }
+            if event.modifiers.control && !event.modifiers.alt {
+                if event.text == "l" { root.edit-address(); return accept; }
+                if event.text == "b" { root.toggle-panel(); return accept; }
+                if event.text == "f" && root.ready && !root.busy { root.dismiss(); search-input.focus(); search-input.select-all(); return accept; }
+                if event.text == "o" { root.command("choose"); return accept; }
+            }
+            if event.modifiers.alt && !event.modifiers.control {
+                if event.text == Key.RightArrow { root.command("forward"); return accept; }
+                if event.text == Key.Home { root.command("home"); return accept; }
+                if event.text == Key.LeftArrow { root.command("back"); return accept; }
+                if event.text == Key.UpArrow { root.command("up"); return accept; }
+            }
+            if event.text == Key.F5 {
+                if !root.busy { root.command("scan"); }
+                return accept;
+            }
+            if event.text == Key.Escape {
+                if address.has-focus { self.focus(); }
+                else if root.busy && !root.show-list { root.command("scan"); }
+                else if root.query != "" { root.query = ""; root.search(""); }
+                else if root.show-list { root.command("map"); }
+                else { self.focus(); root.command("collapse"); }
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            y: 0px; height: 44px; background: Ink.paper;
+            WindowMoveArea {
+                x: 0px; width: parent.width - 226px;
+                Image { x: 17px; y: 10px; width: 24px; height: 24px; source: @image-url("mark.svg"); }
+                Text { x: 50px; text: "DiskFold"; font-family: "Segoe UI"; font-size: 15px; font-weight: 700; color: Ink.text; vertical-alignment: center; }
+                TouchArea { double-clicked => {root.maximized = !root.maximized;} }
+            }
+            Action { x: parent.width - 222px; y: 6px; glyph: Glyph.info;
+                icon-only: true; label: "关于 DiskFold (F1)"; tapped => {root.command("about");} }
+            Action { x: parent.width - 186px; y: 6px; glyph: root.dark ? Glyph.sun : Glyph.moon;
+                icon-only: true; label: root.dark ? "浅色模式" : "深色模式"; tapped => {root.toggle-theme();} }
+            Rectangle { x: parent.width - 148px; y: 13px; height: 18px; width: 1px; background: Ink.edge; }
+            for symbol[i] in [Glyph.minimize, root.maximized ? Glyph.restore : Glyph.maximize, Glyph.close]: Action {
+                x: parent.width - 139px + i * 44px; y: 6px; width: 42px;
+                glyph: symbol; icon-only: true; danger: i == 2;
+                label: i == 0 ? "最小化" : i == 1 ? (root.maximized ? "还原" : "最大化") : "关闭";
+                tapped => {
+                    if i == 0 {root.minimized = true;}
+                    if i == 1 {root.maximized = !root.maximized;}
+                    if i == 2 {root.command("close");}
+                }
+            }
+        }
+
+        Rectangle {
+            y: 44px; height: 59px; background: Ink.base;
+            if !root.welcome: Rectangle {
+                Action { x: 16px; y: 12px; height: 35px; width: 118px; primary: true; label: "选择文件夹"; glyph: Glyph.open; tapped => {root.command("choose");} }
+                Action { x: 143px; y: 14px; icon-only: true; glyph: Glyph.back; label: "后退"; active: root.can-back; tapped => {root.command("back");} }
+                Action { x: 175px; y: 14px; icon-only: true; glyph: Glyph.forward; label: "前进"; active: root.can-forward; tapped => {root.command("forward");} }
+                Action { x: 207px; y: 14px; icon-only: true; glyph: Glyph.up; label: "上一级"; active: root.can-up; tapped => {root.command("up");} }
+                Action { x: 239px; y: 14px; icon-only: true; glyph: Glyph.home; label: "扫描根目录"; active: root.can-up; tapped => {root.command("home");} }
+            }
+            Rectangle {
+                x: root.welcome ? (parent.width - self.width) / 2 : 279px; y: 12px;
+                width: root.welcome ? 548px : parent.width - root.toolbar-side - 292px; height: 35px;
+                background: Ink.paper; border-radius: 8px; border-width: 1px;
+                border-color: address.has-focus ? Ink.blue : transparent;
+                Icon { x: 11px; y: 8px; glyph: Glyph.drive; }
+                if address.text == "" && !address.has-focus: Label { x: 37px; text: "粘贴磁盘或目录路径    Ctrl+L"; color: Ink.muted; }
+                address := TextInput {
+                    x: 37px; width: parent.width - 75px; color: Ink.text; font-size: 13px;
+                    vertical-alignment: center; single-line: true; accessible-label: "扫描路径";
+                    changed has-focus => { if !self.has-focus { self.text = root.current-path; } }
+                    accepted => { root.scan-path(self.text); shortcuts.focus(); }
+                }
+                if !address.has-focus: TouchArea {
+                    mouse-cursor: text;
+                    clicked => { root.edit-address(); }
+                }
+                if address.has-focus: Action {
+                    x: parent.width - 32px; y: 4px; width: 28px; height: 27px;
+                    glyph: Glyph.enter; ink: Ink.blue; icon-only: true; label: "扫描路径";
+                    tapped => { root.scan-path(address.text); shortcuts.focus(); }
+                }
+            }
+            if !root.welcome: Action {
+                x: parent.width - root.toolbar-side + 1px; y: 12px; height: 35px; width: 78px;
+                outlined: true; glyph: root.busy ? Glyph.stop : Glyph.refresh; label: root.busy ? "停止" : "刷新";
+                tapped => {root.command("scan");}
+            }
+            Rectangle {
+                visible: !root.welcome;
+                x: parent.width - root.toolbar-side + 89px; y: 12px; width: root.toolbar-side - 105px; height: 35px;
+                background: Ink.paper; border-radius: 8px; border-width: 1px; border-color: search-input.has-focus ? Ink.blue : transparent;
+                Icon { x: 9px; y: 8px; glyph: Glyph.search; }
+                if root.query == "" && !search-input.has-focus: Label { x: 34px; text: "搜索当前目录"; color: Ink.muted; }
+                search-input := TextInput {
+                    enabled: root.ready && !root.busy;
+                    x: 34px; width: parent.width - 62px; font-size: 13px; color: Ink.text; text <=> root.query;
+                    vertical-alignment: center; single-line: true; accessible-label: "搜索当前目录";
+                    changed has-focus => { if self.has-focus { root.dismiss(); } }
+                    edited => {root.search(self.text);}
+                }
+                if root.query != "" && !root.busy: Action { x: parent.width - 29px; y: 4px; width: 26px; height: 26px; glyph: Glyph.close; label: "清除搜索"; icon-only: true; tapped => {root.query = "";root.search("");} }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Ink.edge; }
+        }
+
+        Rectangle {
+            visible: !root.welcome;
+            x: 0px; y: 103px; width: parent.width - root.side; height: parent.height - 136px;
+            Label { x: 19px; y: 12px; height: 28px; width: parent.width - 270px; text: root.show-list ? root.table-title : root.busy ? "正在扫描  ·  " + root.current-path : root.current-title; font-size: 19px; font-weight: 700; }
+            Label { x: 20px; y: 41px; height: 19px; width: parent.width - 270px; text: root.busy ? root.progress-text : root.summary; font-size: 12px; color: Ink.muted; }
+            Rectangle {
+                visible: !root.busy || root.show-list;
+                x: parent.width - (root.sidebar ? 204px : 242px); y: 17px; width: 186px; height: 36px; background: Ink.track; border-radius: 9px;
+                Action { x: 3px; y: 3px; width: 89px; height: 30px; glyph: Glyph.grid; label: "空间图"; selected: !root.show-list; tapped => {root.command("map");} }
+                Action { x: 94px; y: 3px; width: 89px; height: 30px; glyph: Glyph.tree; active: !root.busy; label: "树视图"; selected: root.tree-mode && root.query == ""; tapped => {root.command("tree");} }
+            }
+            if !root.sidebar: Action {
+                x: parent.width - 48px; y: 19px; glyph: Glyph.panel;
+                icon-only: true; label: "展开侧栏"; tapped => {root.toggle-panel();}
+            }
+            canvas := Rectangle {
+                x: 14px; y: 70px; width: parent.width - 28px; height: parent.height - 83px; clip: true;
+                visible: !root.listing;
+                for b[index] in root.blocks: Rectangle {
+                    private property <bool> chosen: root.selected == b.id && b.grouped == 0;
+                    private property <float> sx: root.zooming ? root.from-w + (1 - root.from-w) * root.zoom : 1;
+                    private property <float> sy: root.zooming ? root.from-h + (1 - root.from-h) * root.zoom : 1;
+                    x: b.left * self.sx + (root.zooming ? root.from-x * (1 - root.zoom) : 0px);
+                    y: b.top * self.sy + (root.zooming ? root.from-y * (1 - root.zoom) : 0px);
+                    width: b.w * self.sx; height: b.h * self.sy; clip: true;
+                    background: b.fill; border-radius: b.folder ? 7px : 4px;
+                    border-width: chosen ? 2px : root.tip-index == index ? 1.5px : b.folder ? 1px : 0px;
+                    border-color: chosen ? (root.dark ? white : #135fc8) : root.tip-index == index ? b.ink : b.ink.with-alpha(0.18);
+                    ItemIcon {
+                        x: b.w >= 64px ? 7px : (parent.width - 16px) / 2; y: b.h > 32px ? 7px : (parent.height - 16px) / 2;
+                        width: 16px; height: 16px;
+                        grouped: b.grouped > 0; folder: b.folder;
+                        colorize: b.ink;
+                    }
+                    if b.w >= 64px: Label {
+                        x: 27px; y: b.h > 32px ? 5px : (parent.height - 20px) / 2; height: 20px;
+                        width: max(0px, parent.width - self.x - (b.expanded && b.w >= 172px ? 84px : 5px));
+                        text: b.grouped > 0 && b.w < 140px ? b.grouped + " 项" : b.name;
+                        color: b.ink; font-weight: b.folder || b.grouped > 0 ? 700 : 400;
+                        font-size: b.expanded || (b.w > 130px && b.h > 65px) ? 13px : 12px;
+                    }
+                    if b.expanded && b.w >= 172px: Label {
+                        x: parent.width - 85px; width: 76px; y: 5px; height: 20px; horizontal-alignment: right;
+                        text: b.size; color: b.ink; font-size: 11px; font-weight: 600;
+                    }
+                    if !b.expanded && b.w > 68px && b.h > 46px: Label {
+                        x: 8px; y: 24px; height: 18px; width: parent.width - 13px; text: b.size; color: b.ink; font-size: 11px;
+                    }
+                    if b.grouped > 0 && b.w > 100px && b.h > 78px: Label {
+                        x: 8px; y: 48px; height: 20px; text: "单击查看明细"; color: b.ink; font-size: 12px;
+                    }
+                }
+                surface := TouchArea {
+                    mouse-cursor: root.tip-index >= 0 ? pointer : default;
+                    function target() -> int {
+                        if !root.zooming { return root.hit-test(self.mouse-x, self.mouse-y); }
+                        return root.hit-test(
+                            (self.mouse-x - root.from-x * (1 - root.zoom)) / (root.from-w + (1 - root.from-w) * root.zoom),
+                            (self.mouse-y - root.from-y * (1 - root.zoom)) / (root.from-h + (1 - root.from-h) * root.zoom));
+                    }
+                    function track-tip() {
+                        if !self.has-hover || root.menu || root.confirming || root.listing { return; }
+                        let index = self.target();
+                        if index < 0 { root.clear-tip(); return; }
+                        root.pointer-x = self.absolute-position.x + self.mouse-x;
+                        root.pointer-y = self.absolute-position.y + self.mouse-y;
+                        // A scan can replace the block at the same index under a stationary mouse.
+                        if root.tip-index == index && root.tip-revision == root.revision && root.hovered != "" { return; }
+                        let b = root.blocks[index];
+                        root.tip-index = index;
+                        root.tip-revision = root.revision;
+                        root.hovered = b.size + "    ·    " + b.path;
+                        root.tip-title = b.name;
+                        root.tip-detail = (b.grouped > 0 ? "合并项目" : b.folder ? "文件夹" : "文件") + "    ·    " + b.size;
+                        if !root.warm && !hint.running { hint.start(); }
+                    }
+                    changed has-hover => {
+                        if self.has-hover { self.track-tip(); }
+                        else { root.clear-tip(); }
+                    }
+                    pointer-event(e) => {
+                        // TouchArea.moved only fires while the pointer is grabbed.
+                        if e.kind == PointerEventKind.move { self.track-tip(); }
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                            let index = self.target();
+                            if index >= 0 && root.blocks[index].grouped == 0 {
+                                root.context(root.blocks[index].id, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                            }
+                        }
+                    }
+                    clicked => {
+                        shortcuts.focus();
+                        if root.armed && animation-tick() - root.pressed-at < 390ms
+                            && abs(self.mouse-x - root.last-x) <= 5px && abs(self.mouse-y - root.last-y) <= 5px {
+                            root.dismiss();
+                            if root.pending.id != root.directory { root.enter-block(root.pending); }
+                            return;
+                        }
+                        let index = self.target();
+                        root.dismiss();
+                        if index < 0 { root.command("collapse"); return; }
+                        let b = root.blocks[index];
+                        if b.grouped > 0 { root.group(b.id, b.offset); return; }
+                        root.pick(b.id);
+                        if b.folder && !b.can-expand { root.enter-block(b); }
+                        else { root.expand(b.id); }
+                        root.pending = b;
+                        root.last-x = self.mouse-x; root.last-y = self.mouse-y;
+                        root.pressed-at = animation-tick();
+                        root.armed = true;
+                    }
+                }
+                if root.blocks.length == 0: Rectangle {
+                    background: Ink.paper; border-radius: 10px;
+                    Icon { x: (parent.width - 42px)/2; y: parent.height/2 - 56px; width: 42px; height: 42px; glyph: Glyph.grid; tint: Ink.blue; }
+                    Label { y: parent.height/2; height: 28px; text: root.busy ? "正在分析文件大小…" : root.ready ? "没有可绘制的非空文件" : "选择文件夹或磁盘开始分析"; horizontal-alignment: center; font-size: 16px; font-weight: 600; }
+                    Label { y: parent.height/2 + 32px; height: 22px; text: root.busy ? root.status : "可在树视图中查看空目录和零字节文件"; color: Ink.muted; horizontal-alignment: center; }
+                }
+            }
+            if root.listing: FileList {
+                x: 8px; y: 70px; width: parent.width - 16px; height: parent.height - 75px;
+                items: root.results; wide: true; tree: root.tree-mode && root.query == ""; directory: root.directory;
+                sort-column: root.sort-column; descending: root.descending;
+                widths <=> root.column-widths;
+                sort(column) => {root.sort(column);}
+                toggle(id) => {root.toggle(id);} selected: root.selected;
+                context(id,px,py) => { root.context(id,px,py); }
+                pick(id) => {shortcuts.focus(); root.dismiss(); root.pick(id);} open(id) => {root.open(id);} hover(id) => {root.hover(id);}
+            }
+        }
+
+        Rectangle {
+            visible: root.side > 0px;
+            y: 103px; x: parent.width - root.side; width: root.toolbar-side; height: parent.height - 136px;
+            background: Ink.panel;
+            Rectangle { x: 0px; width: 1px; background: Ink.edge; }
+            Action { x: parent.width - 46px; y: 11px; glyph: Glyph.panel;
+                icon-only: true; label: "折叠侧栏"; tapped => {root.toggle-panel();} }
+            Label { x: 18px; y: 16px; width: parent.width - 70px; height: 23px; text: root.selection; font-weight: 600; font-size: 15px; }
+            TailPath { x: 18px; y: 42px; width: parent.width - 36px; height: 18px; text: root.selection-path; }
+            Label { x: 17px; y: 65px; height: 38px; text: root.selection-size; font-size: 26px; font-weight: 700; }
+            Label { x: 18px; y: 105px; height: 20px; width: parent.width - 32px; text: root.selection-info; color: Ink.muted; font-size: 12px; }
+            Action { x: 16px; y: 137px; width: parent.width - 135px; height: 32px; outlined: true; glyph: Glyph.open; label: "打开路径"; active: root.ready || root.busy; tapped => {root.command("reveal");} }
+            Action { x: parent.width - 111px; y: 137px; width: 95px; outlined: true; glyph: Glyph.copy; label: "复制路径"; active: root.ready || root.busy; tapped => {root.command("copy");} }
+            Rectangle { x: 16px; y: 186px; width: parent.width - 32px; height: 1px; background: Ink.edge; }
+            Label { x: 18px; y: 196px; height: 32px; text: root.busy ? "当前最大 12 项" : "目录明细"; font-weight: 700; font-size: 14px; }
+            if root.can-enter: Action { x: parent.width - 109px; y: 196px; width: 96px; ink: Ink.blue; label: "进入目录"; glyph: Glyph.enter; tapped => {root.open(root.selected);} }
+            if !root.can-enter: Label { x: parent.width - 98px; width: 80px; y: 196px; height: 32px; text: "按大小降序"; horizontal-alignment: right; color: Ink.muted; font-size: 11px; }
+            FileList {
+                x: 2px; y: 234px; width: parent.width - 4px; height: parent.height - 238px;
+                items: root.rows; live: root.busy; directory: root.directory;
+                selected: root.selected;
+                context(id,px,py) => { root.context(id,px,py); }
+                pick(id) => {root.command("collapse"); root.pick(id);} open(id) => {root.open(id);} hover(id) => {root.hover(id);}
+            }
+        }
+        Rectangle {
+            y: parent.height - 33px; height: 33px; background: Ink.paper;
+            Rectangle { y: 0px; height: 1px; background: Ink.edge; }
+            Rectangle { x: 18px; y: 13px; width: 7px; height: 7px; border-radius: 4px; background: root.busy ? Ink.blue : root.failed ? #cf414c : root.ready ? #21976d : #dc9137; }
+            Label { x: 34px; width: parent.width - 210px; text: root.hovered != "" && !root.failed ? root.hovered : root.status; color: root.failed ? Ink.danger : Ink.muted; font-size: 12px; }
+            if !root.show-list && (root.ready || root.busy): Rectangle {
+                x: parent.width - 154px; width: 140px;
+                Label { x: 0px; text: "显示层级"; width: 55px; color: Ink.muted; font-size: 12px; }
+                Action { x: 57px; y: 4px; width: 25px; height: 25px; glyph: Glyph.minimize; label: "减少层级"; icon-only: true; active: root.levels > 1; tapped => {root.command("less");} }
+                Label { x: 84px; width: 25px; horizontal-alignment: center; text: root.levels; font-weight: 600; }
+                Action { x: 110px; y: 4px; width: 25px; height: 25px; glyph: Glyph.plus; label: "增加层级"; icon-only: true; active: root.levels < 5; tapped => {root.command("more");} }
+            }
+        }
+        if root.welcome: StartPage {
+            y: 103px; height: parent.height - 136px;
+            drives: root.drives;
+            choose => {root.command("choose");}
+            scan(path) => {root.scan-path(path);}
+        }
+
+        if root.tooltip: Rectangle {
+            width: clamp(max(full-name.preferred-width, detail.preferred-width) + 24px, 156px, 248px);
+            height: full-name.height + 42px;
+            x: min(root.width - self.width - 10px,root.pointer-x + 14px);
+            y: root.pointer-y + self.height + 24px < root.height ? root.pointer-y + 18px : max(10px,root.pointer-y - self.height - 14px);
+            background: Ink.base; border-width: 1px; border-color: Ink.edge; border-radius: 9px;
+            drop-shadow-blur: 14px; drop-shadow-color: #00000024; drop-shadow-offset-y: 4px;
+            full-name := Label {
+                x: 12px; y: 9px; width: parent.width - 24px; height: min(self.preferred-height, root.height - 72px);
+                text: root.tip-title; wrap: char-wrap; font-weight: 700;
+            }
+            detail := Label {
+                x: 12px; y: full-name.y + full-name.height + 4px; width: parent.width - 24px; height: 20px;
+                text: root.tip-detail; color: Ink.blue; font-size: 12px;
+            }
+        }
+
+        if root.menu: Rectangle {
+            TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { root.dismiss(); } } }
+            Rectangle {
+                width: 174px; height: 116px;
+                x: min(root.pointer-x, root.width - self.width - 10px);
+                y: min(root.pointer-y, root.height - self.height - 10px);
+                background: Ink.base; border-width: 1px; border-color: Ink.edge; border-radius: 9px;
+                drop-shadow-blur: 16px; drop-shadow-color: #00000025; drop-shadow-offset-y: 4px;
+                for title[i] in ["打开", "打开路径", "复制路径"]: Rectangle {
+                    x: 7px; y: 7px + i * 34px; height: 34px; width: parent.width - 14px;
+                    border-radius: 5px; background: hit.has-hover ? Ink.chosen : transparent;
+                    Icon { x: 10px; y: 8px; glyph: i == 0 ? Glyph.enter : i == 1 ? Glyph.open : Glyph.copy; }
+                    Label { x: 38px; text: title; }
+                    hit := TouchArea {
+                        clicked => { root.menu = false; if i == 0 { root.open(root.menu-id); }
+                            else { root.external(i == 1 ? "reveal" : "copy",root.menu-id); } }
+                    }
+                }
+            }
+        }
+        if root.about: Rectangle {
+            background: #101c344d;
+            TouchArea { clicked => { root.dismiss(); } }
+            Rectangle {
+                width: 438px; height: 252px; border-radius: 14px; background: Ink.base;
+                x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+                border-color: Ink.edge; border-width: 1px;
+                TouchArea {}
+                Image { x: 24px; y: 24px; width: 44px; height: 44px; source: @image-url("mark.svg"); }
+                Label { x: 80px; y: 21px; height: 28px; text: "DiskFold  " + root.version; font-size: 19px; font-weight: 700; }
+                Label { x: 80px; y: 49px; height: 20px; text: "© 2026 DiskFold contributors"; color: Ink.muted; }
+                Label { x: 24px; y: 88px; height: 22px; text: "本软件按 GNU GPL 第 3 版授权，可修改和再分发。"; }
+                Label { x: 24px; y: 112px; height: 22px; text: "不提供任何担保。许可全文见发布包中的 LICENSE。"; }
+                Label { x: 24px; y: 142px; height: 22px; text: "源码与许可    github.com/PFBZSC/DiskFold"; color: Ink.muted; }
+                Label { x: 24px; y: 197px; height: 32px; text: "Rust  +  Slint    ·    Inspired by SpaceSniffer"; font-size: 12px; color: Ink.muted; }
+                Action { x: 330px; y: 195px; width: 84px; height: 36px; label: "关闭"; primary: true; tapped => {root.dismiss();} }
+            }
+        }
+        if root.confirming: Rectangle {
+            background: #101c344d;
+            TouchArea {}
+            Rectangle {
+                width: 430px; height: 202px; border-radius: 14px; background: Ink.base;
+                x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+                border-color: Ink.edge; border-width: 1px;
+                Label { x: 24px; y: 18px; height: 32px; text: "重新扫描整个目录？"; font-size: 19px; font-weight: 700; }
+                TailPath { x: 24px; y: 62px; width: parent.width - 48px; height: 22px; text: root.scan-root; }
+                Label { x: 24px; y: 94px; height: 24px; text: "扫描完成后将更新结果，途中停止可保留原结果。"; color: Ink.muted; }
+                Action { x: 208px; y: 144px; width: 88px; height: 36px; label: "取消"; outlined: true; tapped => {root.confirming = false;} }
+                Action { x: 306px; y: 144px; width: 100px; height: 36px; label: "确认刷新"; primary: true; tapped => {root.command("refresh");} }
+            }
+        }
+        if !root.maximized: Rectangle {
+            border-width: 1px; border-color: Ink.edge; border-radius: 8px;
+        }
+    }
+}

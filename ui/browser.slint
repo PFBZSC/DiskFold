@@ -1,0 +1,227 @@
+import { ListView } from "std-widgets.slint";
+import { Ink, Glyph, Icon, ItemIcon, Label, Action, TailPath, ScrollRail } from "controls.slint";
+
+export struct Item {
+    id: int, name: string, size: string, path: string, folder: bool,
+    share: float, percent: string, tint: color, depth: int,
+    expanded: bool, expandable: bool, files: string, folders: string, count: string,
+    modified: string, attributes: string,
+}
+
+component Cell inherits Label {
+    horizontal-alignment: right;
+    font-size: 12px;
+}
+
+export component FileList inherits Rectangle {
+    in property <[Item]> items;
+    in property <bool> wide;
+    in property <bool> live;
+    in property <bool> tree;
+    in property <int> selected;
+    in property <int> directory;
+    callback pick(int);
+    callback open(int);
+    callback hover(int);
+    callback context(int, length, length);
+    callback toggle(int);
+    changed directory => { root.pending = -1; list.content-y = 0px; }
+    changed live => { if root.live { root.pending = -1; list.content-y = 0px; } }
+    changed tree => { list.content-x = 0px; list.content-y = 0px; }
+    private property <int> pending: -1;
+    private property <duration> pressed-at;
+    changed items => {
+        if !root.live {
+            root.pending = -1;
+            if !root.tree { list.content-y = 0px; }
+        }
+    }
+    clip: true;
+    callback sort(int);
+    in property <int> sort-column;
+    in property <bool> descending;
+    in-out property <[length]> widths;
+    private property <length> extra: clamp(root.width - 875px, 0px, 540px);
+    private property <length> w0: widths[0] > 0px ? widths[0] : 206px + extra * 0.19;
+    private property <length> w1: widths[1] > 0px ? widths[1] : 106px + extra * 0.18;
+    private property <length> w2: widths[2] > 0px ? widths[2] : 102px + extra * 0.12;
+    private property <length> w3: widths[3] > 0px ? widths[3] : 69px + extra * 0.1;
+    private property <length> w4: widths[4] > 0px ? widths[4] : 76px + extra * 0.1;
+    private property <length> w5: widths[5] > 0px ? widths[5] : 69px + extra * 0.1;
+    private property <length> w6: widths[6] > 0px ? widths[6] : 142px + extra * 0.12;
+    private property <length> w7: widths[7] > 0px ? widths[7] : 74px + extra * 0.09;
+    private property <length> p1: w0;
+    private property <length> p2: p1 + w1;
+    private property <length> p3: p2 + w2;
+    private property <length> p4: p3 + w3;
+    private property <length> p5: p4 + w4;
+    private property <length> p6: p5 + w5;
+    private property <length> p7: p6 + w6;
+    private property <length> p8: p7 + w7;
+    // Resolve both gutters from the fixed row sizes, independent of ListView's
+    // virtualized content measurements. A horizontal rail can displace a row.
+    private property <length> row-height: tree ? 34px : wide ? 54px : 44px;
+    private property <length> body-height: self.height - (tree ? 36px : 0px);
+    private property <length> gutter: 14px;
+    private property <bool> vertical: items.length * row-height > body-height - (tree && p8 + 6px > self.width ? gutter : 0px);
+    private property <bool> horizontal: tree && p8 + 6px > list.width;
+    private property <length> name-width: root.w0;
+    private property <[length]> edges: [0px, p1, p2, p3, p4, p5, p6, p7, p8];
+    private property <[length]> minima: [145px, 96px, 82px, 60px, 70px, 60px, 104px, 60px];
+    if root.tree: Rectangle {
+        x: 0px; y: 0px; height: 34px; width: list.width; clip: true; background: Ink.paper; border-radius: 6px;
+        for title[i] in ["名称","占上级比例","大小","文件","文件夹","项目","修改时间","属性"]: Rectangle {
+            x: list.content-x + root.edges[i]; width: root.edges[i+1] - root.edges[i];
+            background: header.has-hover ? Ink.hover : transparent;
+            Cell {
+                x: i == 0 ? 14px : 6px; width: parent.width - self.x - 9px;
+                horizontal-alignment: i == 0 ? left : right;
+                text: title + (root.sort-column == i ? (root.descending ? " ↓" : " ↑") : "");
+                color: root.sort-column == i ? Ink.blue : Ink.muted;
+                font-weight: root.sort-column == i ? 700 : 500;
+            }
+            header := TouchArea {
+                x: 5px; width: parent.width - 10px;
+                mouse-cursor: pointer;
+                clicked => { root.sort(i); list.content-y = 0px; }
+            }
+            divider := TouchArea {
+                x: parent.width - 5px; width: 10px; mouse-cursor: ew-resize;
+                moved => {
+                    if self.pressed {
+                        root.widths[i] = clamp(parent.width + self.mouse-x - self.pressed-x, root.minima[i], 800px);
+                    }
+                }
+                double-clicked => { root.widths[i] = 0px; }
+                Rectangle {
+                    x: 4px; y: 8px; height: 18px; width: divider.has-hover || divider.pressed ? 2px : 1px;
+                    background: divider.has-hover || divider.pressed ? Ink.blue : Ink.edge;
+                }
+            }
+        }
+    }
+    list := ListView {
+        x: 0px; y: root.tree ? 36px : 0px;
+        width: root.width - (root.vertical ? root.gutter : 0px);
+        height: root.body-height - (root.horizontal ? root.gutter : 0px);
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: always-off;
+        content-width: root.tree ? max(self.visible-width, root.p8 + 6px) : self.visible-width;
+        for row in root.items: Rectangle {
+            width: list.content-width;
+            height: root.row-height;
+            Rectangle {
+                x: 5px; y: 1px; height: parent.height - 2px; width: parent.width - 10px;
+                background: row.id == root.selected ? Ink.chosen : tap.has-hover ? Ink.hover : transparent;
+                border-radius: 5px;
+                property <length> indent: root.tree ? min(row.depth * 17px, root.name-width - 110px) + 25px : 10px;
+                if root.tree && row.depth > 0: Rectangle { x: parent.indent - 30px; width: 1px; background: Ink.edge; }
+                ItemIcon { x: parent.indent; y: (parent.height - 18px)/2; folder: row.folder;
+                    colorize: root.tree ? (row.folder ? Ink.blue : #19a58a) : row.tint; }
+                Label { x: parent.indent + 25px; y: root.tree ? 5px : 4px; height: 22px;
+                    width: root.tree ? root.name-width - self.x - 10px : parent.width - (root.wide ? 275px : 126px);
+                    text: row.name; font-weight: row.folder ? 600 : 400; }
+                if root.tree: Rectangle {
+                    x: root.name-width - 5px; width: root.p8 - root.p1;
+                    Rectangle { x: 6px; width: root.w1 - 15px; y: 6px; height: 21px; border-radius: 4px; background: Ink.paper;
+                        Rectangle { x: 0px; width: parent.width * row.share; border-radius: 4px; background: row.folder ? (Ink.dark ? #355986 : #c8dfff) : (Ink.dark ? #16564c : #bdeee1); }
+                        Cell { width: parent.width - 5px; text: row.percent; }
+                    }
+                    Cell { x: root.p2 - root.p1 + 6px; width: root.w2 - 15px; text: row.size; font-weight: 600; }
+                    Cell { x: root.p3 - root.p1 + 6px; width: root.w3 - 15px; text: row.files; color: Ink.muted; }
+                    Cell { x: root.p4 - root.p1 + 6px; width: root.w4 - 15px; text: row.folders; color: Ink.muted; }
+                    Cell { x: root.p5 - root.p1 + 6px; width: root.w5 - 15px; text: row.count; color: Ink.muted; }
+                    Cell { x: root.p6 - root.p1 + 6px; width: root.w6 - 15px; text: row.modified; color: Ink.muted; }
+                    Cell { x: root.p7 - root.p1 + 6px; width: root.w7 - 15px; text: row.attributes; color: Ink.muted; }
+                }
+                if !root.tree: Rectangle {
+                    if root.wide: TailPath { x: 35px; y: 26px; height: 20px; width: parent.width - 275px; text: row.path; }
+                    Cell { x: parent.width - 96px; y: root.wide ? 0px : 4px; height: root.wide ? parent.height : 22px;
+                        width: 85px; text: row.size; font-weight: 600; }
+                    if root.wide: Cell { x: parent.width - 159px; width: 60px; text: row.percent; color: Ink.muted; }
+                    Rectangle {
+                        x: root.wide ? parent.width - 230px : 35px; y: root.wide ? 24px : 30px;
+                        width: root.wide ? 72px : parent.width - 48px; height: 4px;
+                        border-radius: 2px; background: Ink.track;
+                        Rectangle { x: 0px; width: parent.width * row.share; border-radius: 2px; background: row.tint; }
+                    }
+                }
+                tap := TouchArea {
+                    changed has-hover => {root.hover(self.has-hover ? row.id : -1);}
+                    clicked => {
+                        if root.pending == row.id && animation-tick() - root.pressed-at < 390ms {
+                            root.pending = -1;
+                            root.open(row.id);
+                        } else {
+                            root.pending = row.id;
+                            root.pressed-at = animation-tick();
+                            root.pick(row.id);
+                        }
+                    }
+                    pointer-event(e) => {
+                        if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                            root.pending = -1;
+                            root.context(row.id,self.absolute-position.x + self.mouse-x,self.absolute-position.y + self.mouse-y);
+                        }
+                    }
+                }
+                if root.tree && row.expandable: Action {
+                    x: parent.indent - 25px; y: 3px; width: 24px; height: 26px;
+                    glyph: row.expanded ? Glyph.down : Glyph.forward; icon-only: true;
+                    label: row.expanded ? "收起" : "展开"; tapped => {root.toggle(row.id);}
+                }
+            }
+        }
+    }
+    ScrollRail {
+        x: list.width; y: list.y; width: root.gutter; height: list.height;
+        extent: list.content-height; offset <=> list.content-y;
+    }
+    ScrollRail {
+        horizontal: true; x: 0px; y: list.y + list.height; width: list.width; height: root.gutter;
+        extent: list.content-width; offset <=> list.content-x;
+    }
+    if root.items.length == 0: Label { text: root.wide ? "没有匹配的文件或文件夹" : "此目录为空"; horizontal-alignment: center; color: Ink.muted; }
+}
+
+export struct Drive { path: string, label: string, summary: string, used: float }
+
+export component StartPage inherits Rectangle {
+    in property <[Drive]> drives;
+    callback choose();
+    callback scan(string);
+    background: Ink.base;
+    Rectangle {
+        width: 548px; x: (root.width - self.width) / 2;
+        height: min(root.height - 32px, 134px + root.drives.length * 73px);
+        y: max(16px, (root.height - self.height) * 0.38);
+        Label { x: 0px; width: parent.width - 150px; y: 0px; height: 40px; text: "选择扫描位置"; font-size: 25px; font-weight: 700; }
+        Label { x: 0px; width: parent.width - 150px; y: 44px; height: 24px; text: "选择磁盘、打开文件夹，或在上方粘贴路径"; color: Ink.muted; }
+        Action { x: parent.width - 134px; y: 13px; height: 38px; width: 134px; primary: true;
+            label: "选择文件夹"; glyph: Glyph.open; tapped => {root.choose();} }
+        Rectangle { y: 89px; height: 1px; background: Ink.edge; }
+        drives-list := ListView {
+            x: 0px; y: 105px; height: parent.height - 105px;
+            width: parent.width - (root.drives.length * 73px > self.height ? 14px : 0px);
+            horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
+            for drive in root.drives: Rectangle {
+                height: 73px;
+                Rectangle {
+                    y: 3px; height: 66px; background: hit.has-hover ? Ink.chosen : Ink.paper; border-radius: 10px;
+                    Icon { x: 17px; y: 19px; width: 28px; height: 28px; glyph: Glyph.drive; tint: Ink.blue; }
+                    Label { x: 62px; y: 10px; width: 200px; height: 24px; text: drive.label; font-size: 15px; font-weight: 600; }
+                    Cell { x: 250px; y: 10px; height: 24px; width: parent.width - 312px; color: Ink.muted; text: drive.summary; }
+                    Rectangle { x: 62px; y: 42px; width: parent.width - 124px; height: 6px; background: Ink.track; border-radius: 3px;
+                        Rectangle { x: 0px; width: parent.width * drive.used; background: drive.used > 0.93 ? #e58a44 : Ink.blue; border-radius: 3px; }
+                    }
+                    Icon { x: parent.width - 36px; y: 24px; glyph: Glyph.forward; }
+                    hit := TouchArea { mouse-cursor: pointer; clicked => {root.scan(drive.path);} }
+                }
+            }
+        }
+        ScrollRail {
+            x: drives-list.width; y: drives-list.y; width: 14px; height: drives-list.height;
+            extent: drives-list.content-height; offset <=> drives-list.content-y;
+        }
+    }
+}

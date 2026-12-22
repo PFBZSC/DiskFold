@@ -1,0 +1,182 @@
+import { Palette } from "std-widgets.slint";
+
+export global Ink {
+    in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> text: dark ? #e8edf7 : #182638;
+    out property <color> muted: dark ? #a4b1c6 : #637286;
+    out property <color> blue: dark ? #89baff : #2165d5;
+    out property <color> edge: dark ? #344154 : #dfe5ed;
+    out property <color> paper: dark ? #202935 : #f5f7fa;
+    out property <color> base: dark ? #151c26 : #ffffff;
+    out property <color> panel: dark ? #19222e : #fbfcfe;
+    out property <color> hover: dark ? #2e3b50 : #e8eef6;
+    out property <color> chosen: dark ? #243e61 : #e9f1ff;
+    out property <color> track: dark ? #304055 : #e7ecf2;
+    out property <color> thumb: dark ? #687a92 : #a5b3c6;
+    out property <color> danger: dark ? #ff99a1 : #b42e3b;
+}
+
+export component ScrollRail inherits Rectangle {
+    in property <bool> horizontal;
+    in property <length> extent;
+    in-out property <length> offset;
+    private property <length> page: horizontal ? self.width : self.height;
+    private property <length> range: max(0px, extent - page);
+    private property <length> length: min(page, max(32px, page * (page / max(1px, extent))));
+    private property <length> travel: max(0px, page - length);
+    private property <length> position: travel * clamp(-offset / max(1px, range), 0, 1);
+    private property <bool> active: hit.has-hover || hit.pressed;
+    private property <length> thickness: active ? 8px : 5px;
+    animate thickness { duration: 100ms; easing: ease-out; }
+    visible: range > 0px;
+
+    Rectangle {
+        x: root.horizontal ? 0px : (parent.width - self.width) / 2;
+        y: root.horizontal ? (parent.height - self.height) / 2 : 0px;
+        width: root.horizontal ? parent.width : root.thickness;
+        height: root.horizontal ? root.thickness : parent.height;
+        border-radius: root.thickness / 2;
+        background: root.active ? Ink.track : transparent;
+        Rectangle {
+            x: root.horizontal ? root.position : 0px;
+            y: root.horizontal ? 0px : root.position;
+            width: root.horizontal ? root.length : parent.width;
+            height: root.horizontal ? parent.height : root.length;
+            border-radius: root.thickness / 2;
+            background: hit.pressed ? Ink.blue : hit.has-hover ? Ink.muted : Ink.thumb;
+        }
+    }
+    hit := TouchArea {
+        private property <length> cursor: root.horizontal ? self.mouse-x : self.mouse-y;
+        private property <length> grab;
+        private property <bool> dragging;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                self.grab = self.cursor - root.position;
+                self.dragging = self.grab >= 0px && self.grab <= root.length;
+                if !self.dragging {
+                    root.offset = clamp(root.offset + (self.grab < 0px ? root.page : -root.page), -root.range, 0px);
+                }
+            } else if e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel {
+                self.dragging = false;
+            }
+        }
+        moved => {
+            if self.pressed && self.dragging {
+                root.offset = -root.range * clamp((self.cursor - self.grab) / max(1px, root.travel), 0, 1);
+            }
+        }
+        scroll-event(e) => {
+            let delta = root.horizontal && e.delta-x != 0px ? e.delta-x : e.delta-y;
+            root.offset = clamp(root.offset + delta, -root.range, 0px);
+            return accept;
+        }
+    }
+}
+
+export global Glyph {
+    out property <string> forward: "M8 4 L14 10 L8 16";
+    out property <string> down: "M4 7 L10 13 L16 7";
+    out property <string> home: "M2 9 L10 2 L18 9 M4 8 V17 H8 V12 H12 V17 H16 V8";
+    out property <string> tree: "M2 2 H8 V7 H2 Z M5 7 V15 H11 M11 12 H18 V18 H11 Z M5 9 H14 V6 M11 2 H18 V6 H11 Z";
+    out property <string> panel: "M4 3 H16 Q18 3 18 5 V15 Q18 17 16 17 H4 Q2 17 2 15 V5 Q2 3 4 3 Z M12 3 V17";
+    out property <string> moon: "M17 12 A8 8 0 0 1 8 2 A8 8 0 1 0 17 12 Z";
+    out property <string> info: "M10 2 A8 8 0 1 1 10 18 A8 8 0 1 1 10 2 M10 9 V14 M10 6 V6.3";
+    out property <string> sun: "M14 10 A4 4 0 1 1 6 10 A4 4 0 1 1 14 10 M10 1 V3 M10 17 V19 M1 10 H3 M17 10 H19 M4 4 L5 5 M15 15 L16 16 M4 16 L5 15 M15 5 L16 4";
+    out property <string> close: "M5 5 L15 15 M15 5 L5 15";
+    out property <string> minimize: "M4 10 H16";
+    out property <string> maximize: "M5 5 H15 V15 H5 Z";
+    out property <string> restore: "M4 7 H13 V16 H4 Z M7 7 V4 H16 V13 H13";
+    out property <string> open: "M2 15 V5 Q2 3 4 3 H8 L10 5 H16 Q18 5 18 7 M2 16 L5 9 H19 L16 16 Z";
+    out property <string> back: "M12 4 L6 10 L12 16";
+    out property <string> up: "M4 10 L10 4 L16 10 M10 4 V17";
+    out property <string> refresh: "M17 9 A7 7 0 1 0 16 14 M17 4 V9 H12";
+    out property <string> stop: "M5 5 H15 V15 H5 Z";
+    out property <string> search: "M14.3 8.5 A5.8 5.8 0 1 1 2.7 8.5 A5.8 5.8 0 1 1 14.3 8.5 M13 13 L18 18";
+    out property <string> grid: "M2 3 H9 V17 H2 Z M12 3 H18 V9 H12 Z M12 12 H18 V17 H12 Z";
+    out property <string> list: "M3 5 H5 M8 5 H17 M3 10 H5 M8 10 H17 M3 15 H5 M8 15 H17";
+    out property <string> copy: "M7 7 H17 V18 H7 Z M4 13 H3 V2 H13 V4";
+    out property <string> enter: "M4 10 H16 M11 5 L16 10 L11 15";
+    out property <string> plus: "M4 10 H16 M10 4 V16";
+    out property <string> drive: "M2 10 L5 4 H15 L18 10 V16 H2 Z M2 10 H18 M14 13 H15";
+}
+
+// Partial redraws of live Paths can darken unrelated icons in the software renderer.
+export component ItemIcon inherits Image {
+    in property <bool> folder;
+    in property <bool> grouped;
+    width: 18px; height: 18px;
+    source: grouped ? @image-url("layers.svg") :
+        folder ? @image-url("folder.svg") : @image-url("file.svg");
+}
+
+export component Icon inherits Path {
+    in property <string> glyph;
+    in property <color> tint: Ink.muted;
+    width: 18px; height: 18px;
+    viewbox-width: 20; viewbox-height: 20;
+    commands: glyph;
+    stroke: tint; stroke-width: 1.55px;
+    stroke-line-cap: round; stroke-line-join: round;
+}
+
+export component Label inherits Text {
+    color: Ink.text; font-size: 13px;
+    vertical-alignment: center; overflow: elide;
+}
+
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> active: true;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> outlined;
+    in property <bool> selected;
+    in property <bool> icon-only;
+    in property <color> ink: Ink.text;
+    callback tapped();
+    width: 32px; height: 32px; border-radius: 7px;
+    accessible-role: button; accessible-label: label; accessible-enabled: active;
+    accessible-action-default => { if root.active { root.tapped(); } }
+    opacity: active ? 1 : 0.38;
+    background: danger && hit.has-hover ? #dc3945 :
+        primary ? (hit.pressed ? #154fa9 : hit.has-hover ? #367aed : #2165d5) :
+        hit.pressed ? Ink.track : selected ? Ink.base : hit.has-hover ? Ink.hover : outlined ? Ink.base : transparent;
+    border-width: keys.has-focus || outlined || selected ? 1px : 0px;
+    border-color: keys.has-focus ? Ink.blue : Ink.edge;
+    private property <color> tint: primary || (danger && hit.has-hover) ? white : selected ? Ink.blue : ink;
+    HorizontalLayout {
+        alignment: center; spacing: 6px;
+        if root.glyph != "": Rectangle {
+            width: 17px;
+            Icon { y: (parent.height - self.height) / 2; width: 17px; height: 17px; glyph: root.glyph; tint: root.tint; }
+        }
+        if !root.icon-only: Text {
+            text: root.label; font-size: 13px; font-weight: 600;
+            vertical-alignment: center; color: root.tint;
+        }
+    }
+    keys := FocusScope {
+        enabled: root.active;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.tapped(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { enabled: root.active; mouse-cursor: pointer; clicked => {root.tapped();} }
+}
+
+
+export component TailPath inherits Rectangle {
+    in property <string> text;
+    clip: true;
+    Label { x: 0px; width: 13px; text: "…"; visible: path.width > root.width; font-size: 12px; color: Ink.muted; }
+    Rectangle {
+        x: path.width > root.width ? 13px : 0px; width: root.width - self.x; clip: true;
+        path := Text {
+            text: root.text; color: Ink.muted; font-size: 12px; vertical-alignment: center;
+            width: self.preferred-width; x: min(0px, parent.width - self.width);
+        }
+    }
+}
