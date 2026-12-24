@@ -261,56 +261,122 @@ pub fn stream(
             "请选择非链接的实际目录",
         ));
     }
-    let mut pending = vec![(0, root.to_owned())];
-    let mut next_id = 1;
-    let mut batch = Batch {
-        root_details: Some(Details::read(&meta)),
-        ..Batch::default()
-    };
-    let mut last = Instant::now();
-    while let Some((id, path)) = pending.pop() {
-        cancelled(progress)?;
-        let entries = match fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(e) if id == 0 => return Err(e),
-            Err(_) => {
-                batch.skipped += 1;
-                continue;
-            }
-        };
-        for item in entries {
-            cancelled(progress)?;
-            let Ok((name, meta)) = item.and_then(|e| Ok((e.file_name(), e.metadata()?))) else {
-                batch.skipped += 1;
-                continue;
-            };
-            if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
-                batch.skipped += 1;
-                continue;
-            }
-            if meta.is_dir() {
-                pending.push((next_id, path.join(&name)));
-            }
-            next_id += 1;
-            batch.nodes.push(Node {
-                details: Details::read(&meta),
-                name,
-                parent: id,
-                bytes: if meta.is_file() { meta.len() } else { 0 },
-                files: u64::from(meta.is_file()),
-                folders: 0,
-                children: meta.is_dir().then(Vec::new),
+    use std::sync::{mpsc, Mutex};
+
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(1, 12);
+    let (tasks, work) = mpsc::channel::<(usize, PathBuf)>();
+    let work = Mutex::new(work);
+    std::thread::scope(|scope| {
+        // Workers only enumerate. The coordinator assigns stable IDs before
+        // dispatching children, so every parent arrives before its descendants.
+        let (tx, rx) = mpsc::sync_channel(workers * 2);
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let work = &work;
+            scope.spawn(move || loop {
+                let task = work.lock().unwrap().recv();
+                let Ok((id, path)) = task else { break };
+                let result = read_directory(id, &path, progress, |chunk| {
+                    tx.send(Ok((path.clone(), chunk, false))).is_ok()
+                });
+                if tx.send(result.map(|chunk| (path, chunk, true))).is_err() {
+                    break;
+                }
             });
-            if batch.nodes.len() >= 1024 || last.elapsed() >= Duration::from_millis(60) {
+        }
+        drop(tx);
+        let mut pending = vec![(0, root.to_owned())];
+        let mut active = 0;
+        let mut next_id = 1;
+        let mut batch = Batch {
+            root_details: Some(Details::read(&meta)),
+            ..Batch::default()
+        };
+        let mut last = Instant::now();
+        while active > 0 || !pending.is_empty() {
+            cancelled(progress)?;
+            while active < workers * 2 {
+                let Some(task) = pending.pop() else { break };
+                tasks.send(task).unwrap();
+                active += 1;
+            }
+            let (path, chunk, done) = rx.recv().map_err(|_| io::ErrorKind::Interrupted)??;
+            active -= usize::from(done);
+            batch.skipped += chunk.skipped;
+            for node in chunk.nodes {
+                if node.children.is_some() {
+                    pending.push((next_id, path.join(&node.name)));
+                }
+                next_id += 1;
+                batch.nodes.push(node);
+            }
+            if batch.nodes.len() >= 4096 || last.elapsed() >= Duration::from_millis(60) {
                 if !send(std::mem::take(&mut batch)) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 last = Instant::now();
             }
         }
+        // Close both channels before the scope joins idle or blocked workers.
+        drop(tasks);
+        drop(rx);
+        cancelled(progress)?;
+        if !send(batch) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    })
+}
+
+fn read_directory(
+    id: usize,
+    path: &Path,
+    progress: &Progress,
+    mut emit: impl FnMut(Batch) -> bool,
+) -> io::Result<Batch> {
+    cancelled(progress)?;
+    let mut chunk = Batch::default();
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if id == 0 => return Err(e),
+        Err(_) => {
+            chunk.skipped = 1;
+            return Ok(chunk);
+        }
+    };
+    let mut last = Instant::now();
+    for item in entries {
+        cancelled(progress)?;
+        let Ok((name, meta)) = item.and_then(|e| Ok((e.file_name(), e.metadata()?))) else {
+            chunk.skipped += 1;
+            continue;
+        };
+        if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
+            chunk.skipped += 1;
+            continue;
+        }
+        chunk.nodes.push(Node {
+            details: Details::read(&meta),
+            name,
+            parent: id,
+            bytes: if meta.is_file() { meta.len() } else { 0 },
+            files: u64::from(meta.is_file()),
+            folders: 0,
+            children: meta.is_dir().then(Vec::new),
+        });
+        if chunk.nodes.len() >= 4096
+            || (chunk.nodes.len().is_multiple_of(128)
+                && last.elapsed() >= Duration::from_millis(60))
+        {
+            if !emit(std::mem::take(&mut chunk)) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            last = Instant::now();
+        }
     }
-    send(batch);
-    Ok(())
+    Ok(chunk)
 }
 
 #[cfg(test)]
@@ -425,6 +491,33 @@ mod tests {
             scan(Path::new("missing"), &p).unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[test]
+    fn parallel_scan_preserves_paths_hard_links_and_counts() {
+        let root = std::env::temp_dir().join(format!("diskfold-pool-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source");
+        fs::write(&source, [1; 17]).unwrap();
+        for i in 0..64 {
+            let dir = root.join(i.to_string()).join("nested");
+            fs::create_dir_all(&dir).unwrap();
+            fs::hard_link(&source, dir.join("link")).unwrap();
+        }
+        let tree = scan(&root, &Progress::default()).unwrap();
+        let n = &tree.nodes[0];
+        assert_eq!(
+            (n.bytes, n.files, n.folders, tree.skipped),
+            (65 * 17, 65, 128, 0)
+        );
+        for i in 0..64 {
+            let path = root.join(i.to_string()).join("nested");
+            let id = tree.directory(&path).unwrap();
+            assert_eq!(tree.path(tree.children(id)[0]), path.join("link"));
+        }
+        let err = stream(&root, &Progress::default(), |_| false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
