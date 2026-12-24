@@ -22,7 +22,11 @@
 
 从 [Releases](https://github.com/PFBZSC/DiskFold/releases) 下载 `DiskFold-版本号-windows-x64.zip`，解压后双击 **DiskFold.exe**。程序约 16 MiB，界面资源已内嵌，只需这一个 EXE 即可运行。
 
-启动后选择磁盘或文件夹，也可以按 `Ctrl+L` 粘贴路径。DiskFold 会在后台扫描，读到的项目会陆续出现在空间图里。扫描期间可以进入目录、查看明细或随时停止。
+启动后选择磁盘或文件夹，也可以按 `Ctrl+L` 粘贴路径。默认使用多线程并行读取目录，项目会陆续出现在空间图里。扫描期间可以进入目录、查看明细或随时停止。
+
+**快速扫描 NTFS 整盘**时，右键单击 DiskFold.exe，选择「以管理员身份运行」，再选择本地固定磁盘的根目录，例如 `C:\`。DiskFold 会尝试只读访问 NTFS 主文件表（MFT）。扫描时显示已读取的记录数，索引建好后一次性显示空间图，底栏会标注「NTFS MFT」。按 Esc 可停止。
+
+程序不会主动请求提权。普通权限、单独的文件夹、其他文件系统以及无法完整读取主文件表时，都使用并行目录扫描。MFT 模式可能显示常规目录访问权限以外的文件名和大小。DiskFold 只提取文件元数据，不保存文件内容。扫描期间的文件变化和系统尚未写回的元数据可能造成统计差异。
 
 也可以从 PowerShell 直接打开一个目录。
 
@@ -91,7 +95,17 @@ cargo clippy --release --locked --all-targets -- -D warnings
 cargo test --release --locked
 ```
 
-`src/scan.rs` 负责扫描与搜索，`src/treemap.rs` 计算空间图布局，`src/view.rs` 生成界面模型。窗口和控件位于 `ui/`，由 Slint 在构建时编译。
+在 PowerShell 中运行扫描基准。计时包含后台扫描、建树、排序和界面模型更新，不含编译、启动和实际窗口绘制。比较性能时请保持权限和目录一致，并分别记录首次与重复扫描。
+
+```powershell
+$env:DISKFOLD_BENCH_ROOT = 'C:\'
+$env:DISKFOLD_BENCH_RUNS = '5'
+cargo test --release --locked benchmark_scan -- --ignored --nocapture
+```
+
+管理员终端可另行运行 `cargo test --release --locked compare_mft_with_directories -- --ignored --nocapture`，使用同一环境变量指定 NTFS 盘符根目录，按路径对照两次扫描结果。此检查同时保留两棵目录树，会占用更多内存。
+
+`src/scan.rs` 负责并行目录扫描与搜索，`src/scan/ntfs.rs` 负责主文件表读取与索引构建，`src/treemap.rs` 计算空间图布局，`src/view.rs` 生成界面模型。窗口和控件位于 `ui/`，由 Slint 在构建时编译。
 
 </details>
 
