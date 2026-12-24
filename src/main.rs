@@ -820,12 +820,11 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn map_tracks_unpressed_motion_and_opens_groups_on_first_click() {
+    fn test_window() -> (AppWindow, Rc<std::cell::Cell<Duration>>) {
         use slint::platform::{
             self,
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-            Platform, WindowAdapter, WindowEvent,
+            Platform, WindowAdapter,
         };
         use std::cell::Cell;
 
@@ -843,6 +842,38 @@ mod tests {
         let ui = AppWindow::new().unwrap();
         ui.window().set_size(slint::PhysicalSize::new(1190, 730));
         install_hit_test(&ui);
+        (ui, clock)
+    }
+
+    #[test]
+    #[ignore = "set DISKFOLD_BENCH_ROOT to an existing directory"]
+    fn benchmark_scan() {
+        let root = PathBuf::from(std::env::var_os("DISKFOLD_BENCH_ROOT").unwrap());
+        let (ui, _) = test_window();
+        let mut state = State::default();
+        let start = Instant::now();
+        state.start(&ui, Some(root));
+        while state.job.is_some() {
+            std::thread::sleep(Duration::from_millis(20));
+            state.tick(&ui);
+        }
+        let tree = state.tree.unwrap();
+        let n = &tree.nodes[0];
+        println!(
+            "{:?} files={} folders={} bytes={} skipped={}",
+            start.elapsed(),
+            n.files,
+            n.folders,
+            n.bytes,
+            tree.skipped
+        );
+    }
+
+    #[test]
+    fn map_tracks_unpressed_motion_and_opens_groups_on_first_click() {
+        use slint::platform::{self, WindowEvent};
+        use std::cell::Cell;
+        let (ui, clock) = test_window();
         ui.set_busy(true);
         let block = |left, path: &str| Block {
             left,
