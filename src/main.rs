@@ -66,7 +66,13 @@ impl Job {
         let result = loop {
             match self.rx.try_recv() {
                 Ok(scan::Update::Append(batch)) => self.live.append(batch, &mut dirty),
-                Ok(scan::Update::Finished(result)) => break Some(result),
+                Ok(scan::Update::Finished(result)) => {
+                    break Some(result.map(|index| {
+                        if let Some(tree) = index {
+                            self.live = tree;
+                        }
+                    }))
+                }
                 Err(mpsc::TryRecvError::Empty) => break None,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     break Some(Err(std::io::Error::other("扫描线程意外退出")))
@@ -150,7 +156,7 @@ impl State {
         self.report = format!("正在扫描 {}", path.display());
         self.navigate(ui, 0);
         std::thread::spawn(move || {
-            let result = scan::stream(&path, &progress, |batch| {
+            let result = scan::run(&path, &progress, |batch| {
                 tx.send(scan::Update::Append(batch)).is_ok()
             });
             let _ = tx.send(scan::Update::Finished(result));
@@ -184,7 +190,12 @@ impl State {
     fn finish(&mut self, ui: &AppWindow) {
         let job = self.job.take().unwrap();
         self.report = format!(
-            "扫描用时 {:.2} 秒    ·    跳过 {} 项    ·    双击进入目录或定位文件",
+            "{}扫描用时 {:.2} 秒    ·    跳过 {} 项    ·    双击进入目录或定位文件",
+            if job.progress.mft_records.load(Relaxed) > 0 {
+                "NTFS MFT "
+            } else {
+                ""
+            },
             job.start.elapsed().as_secs_f32(),
             job.live.skipped
         );
@@ -236,6 +247,15 @@ impl State {
                 }
                 None if job.painted.elapsed() >= Duration::from_millis(140) => {
                     job.painted = Instant::now();
+                    let records = job.progress.mft_records.load(Relaxed);
+                    if records > 0 {
+                        let seconds = job.start.elapsed().as_secs_f32();
+                        let message = format!(
+                            "正在建立 NTFS 索引    ·    已读取 {records} 条 MFT 记录    ·    {seconds:.1} 秒"
+                        );
+                        ui.set_progress_text(message.into());
+                        return;
+                    }
                     ui.set_progress_text(
                         format!(
                             "已扫描 {} 项    ·    {}    ·    {:.1} 秒",
@@ -850,13 +870,21 @@ mod tests {
     fn benchmark_scan() {
         let root = PathBuf::from(std::env::var_os("DISKFOLD_BENCH_ROOT").unwrap());
         let (ui, _) = test_window();
+        let runs = std::env::var("DISKFOLD_BENCH_RUNS").map_or(1, |s| s.parse::<usize>().unwrap());
+        for _ in 0..runs {
+            benchmark_once(&ui, root.clone());
+        }
+    }
+
+    fn benchmark_once(ui: &AppWindow, root: PathBuf) {
         let mut state = State::default();
         let start = Instant::now();
-        state.start(&ui, Some(root));
+        state.start(ui, Some(root));
         while state.job.is_some() {
             std::thread::sleep(Duration::from_millis(20));
-            state.tick(&ui);
+            state.tick(ui);
         }
+        println!("{}", state.report);
         let tree = state.tree.unwrap();
         let n = &tree.nodes[0];
         println!(

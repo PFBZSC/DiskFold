@@ -3,13 +3,17 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(windows)]
+mod ntfs;
 
 #[derive(Default)]
 pub struct Progress {
     pub cancel: AtomicBool,
+    pub mft_records: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -161,7 +165,31 @@ pub struct Batch {
 
 pub enum Update {
     Append(Batch),
-    Finished(io::Result<()>),
+    Finished(io::Result<Option<Tree>>),
+}
+
+pub fn run(
+    root: &Path,
+    progress: &Progress,
+    send: impl FnMut(Batch) -> bool,
+) -> io::Result<Option<Tree>> {
+    cancelled(progress)?;
+    #[cfg(windows)]
+    if let Some(drive) = ntfs::drive_root(root) {
+        // Publish only a complete index. No partial MFT nodes can leak into
+        // the directory scan if the volume changes or access is denied.
+        match ntfs::scan(root, drive, progress) {
+            Ok(tree) => return Ok(Some(tree)),
+            Err(_error) => {
+                #[cfg(test)]
+                eprintln!("NTFS fallback: {_error}");
+                progress.mft_records.store(0, Relaxed);
+                cancelled(progress)?;
+            }
+        }
+    }
+    stream(root, progress, send)?;
+    Ok(None)
 }
 
 impl Tree {
@@ -248,11 +276,7 @@ fn cancelled(progress: &Progress) -> io::Result<()> {
     Ok(())
 }
 
-pub fn stream(
-    root: &Path,
-    progress: &Progress,
-    mut send: impl FnMut(Batch) -> bool,
-) -> io::Result<()> {
+fn stream(root: &Path, progress: &Progress, mut send: impl FnMut(Batch) -> bool) -> io::Result<()> {
     cancelled(progress)?;
     let meta = fs::symlink_metadata(root)?;
     if is_link(&meta) {
