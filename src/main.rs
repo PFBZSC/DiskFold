@@ -1017,6 +1017,9 @@ mod tests {
         assert!(ui.get_guiding());
         advance(3000);
         assert!(!ui.get_guiding());
+        ui.set_dark(false);
+        click(984., 22.);
+        assert!(ui.get_dark());
         click(948., 22.);
         assert!(ui.get_permission_menu());
         click(1080., 144.);

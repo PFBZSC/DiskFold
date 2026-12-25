@@ -263,10 +263,10 @@ export component AppWindow inherits Window {
                 label: root.elevated ? "运行权限，当前为管理员" : "运行权限，当前为普通权限";
                 tapped => { root.command("permissions"); }
             }
-            Action { x: parent.width - 222px; y: 6px; glyph: Glyph.info;
-                icon-only: true; label: "关于 DiskFold (F1)"; tapped => {root.command("about");} }
-            Action { x: parent.width - 186px; y: 6px; glyph: root.dark ? Glyph.sun : Glyph.moon;
+            Action { x: parent.width - 222px; y: 6px; glyph: root.dark ? Glyph.sun : Glyph.moon;
                 icon-only: true; label: root.dark ? "浅色模式" : "深色模式"; tapped => {root.toggle-theme();} }
+            Action { x: parent.width - 186px; y: 6px; glyph: Glyph.info;
+                icon-only: true; label: "关于 DiskFold (F1)"; tapped => {root.command("about");} }
             Rectangle { x: parent.width - 148px; y: 13px; height: 18px; width: 1px; background: Ink.edge; }
             for symbol[i] in [Glyph.minimize, root.maximized ? Glyph.restore : Glyph.maximize, Glyph.close]: Action {
                 x: parent.width - 139px + i * 44px; y: 6px; width: 42px;
@@ -571,7 +571,7 @@ export component AppWindow inherits Window {
         if root.permission-menu: Rectangle {
             TouchArea { clicked => { root.dismiss(); } }
             Rectangle {
-                width: 324px; height: root.elevated ? 147px : 197px;
+                width: 324px; height: root.elevated ? 159px : 209px;
                 x: root.width - 242px - self.width / 2; y: 46px;
                 background: Ink.base; border-width: 1px; border-color: Ink.edge; border-radius: 11px;
                 drop-shadow-blur: 18px; drop-shadow-offset-y: 5px; drop-shadow-color: #00000027;
@@ -581,7 +581,7 @@ export component AppWindow inherits Window {
                     horizontal-alignment: right; text: root.elevated ? "当前为管理员" : "当前为普通权限"; }
                 Label { x: 18px; y: 40px; height: 22px; color: Ink.muted; text: "管理员权限可加速 NTFS 整盘扫描。"; }
                 Rectangle { x: 18px; y: 72px; height: 1px; width: parent.width - 36px; background: Ink.edge; }
-                Action {
+                preference := Action {
                     x: 10px; y: 81px; width: parent.width - 20px; height: 34px; icon-only: true;
                     label: "始终以管理员身份运行，" + (root.always-admin ? "已开启" : "已关闭");
                     tapped => { root.permission-action(root.always-admin ? "disable" : "enable"); }
@@ -592,10 +592,10 @@ export component AppWindow inherits Window {
                             border-radius: 7px; background: white; animate x {duration: 140ms; easing: ease-out;} }
                     }
                 }
-                Label { x: 18px; y: 112px; height: 21px; font-size: 12px; color: Ink.muted;
+                preference-hint := Label { x: 18px; y: preference.y + preference.height + 9px; height: 21px; font-size: 12px; color: Ink.muted;
                     text: root.always-admin ? "下次启动时，DiskFold 将请求管理员权限。" : "下次启动时，DiskFold 不会主动请求权限。"; }
                 if !root.elevated: Action {
-                    x: 18px; y: 145px; width: parent.width - 36px; height: 34px; primary: true;
+                    x: 18px; y: preference-hint.y + preference-hint.height + 12px; width: parent.width - 36px; height: 34px; primary: true;
                     active: !root.busy; glyph: Glyph.shield;
                     label: root.busy ? "请先停止扫描" : root.ready ? "以管理员身份重启并重新扫描" : "以管理员身份重启";
                     tapped => { root.dismiss(); root.permission-action("restart"); }
