@@ -92,7 +92,7 @@ export component AppWindow inherits Window {
         root.hovered = "";
         if !surface.has-hover { hint.stop(); root.warm = false; }
     }
-    function dismiss() {
+    public function dismiss() {
         root.guiding = false;
         root.permission-menu = false;
         root.about = false;

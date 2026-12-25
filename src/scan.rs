@@ -159,37 +159,44 @@ fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 #[derive(Default)]
 pub struct Batch {
     root_details: Option<Details>,
+    capacity_hint: usize,
     nodes: Vec<Node>,
     skipped: u64,
 }
 
 pub enum Update {
     Append(Batch),
-    Finished(io::Result<Option<Tree>>),
+    Reset,
+    Finished(io::Result<()>),
 }
 
 pub fn run(
     root: &Path,
     progress: &Progress,
-    send: impl FnMut(Batch) -> bool,
-) -> io::Result<Option<Tree>> {
+    mut send: impl FnMut(Update) -> bool,
+) -> io::Result<()> {
     cancelled(progress)?;
     #[cfg(windows)]
     if let Some(drive) = ntfs::drive_root(root) {
-        // Publish only a complete index. No partial MFT nodes can leak into
-        // the directory scan if the volume changes or access is denied.
-        match ntfs::scan(root, drive, progress) {
-            Ok(tree) => return Ok(Some(tree)),
-            Err(_error) => {
-                #[cfg(test)]
-                eprintln!("NTFS fallback: {_error}");
-                progress.mft_records.store(0, Relaxed);
-                cancelled(progress)?;
-            }
+        let mut published = false;
+        let result = ntfs::scan(drive, progress, |batch| {
+            published = true;
+            send(Update::Append(batch))
+        });
+        if result.is_ok() {
+            return result;
+        }
+        #[cfg(test)]
+        eprintln!("NTFS fallback: {}", result.unwrap_err());
+        cancelled(progress)?;
+        progress.mft_records.store(0, Relaxed);
+        // The directory walk starts its own ID sequence. Discard the MFT
+        // preview first, even if there are still queued batches in transit.
+        if published && !send(Update::Reset) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
     }
-    stream(root, progress, send)?;
-    Ok(None)
+    stream(root, progress, |batch| send(Update::Append(batch)))
 }
 
 impl Tree {
@@ -210,6 +217,9 @@ impl Tree {
     }
 
     pub fn append(&mut self, batch: Batch, dirty: &mut HashSet<usize>) {
+        if batch.capacity_hint > 0 {
+            let _ = self.nodes.try_reserve_exact(batch.capacity_hint);
+        }
         if let Some(details) = batch.root_details {
             self.nodes[0].details = details;
         }
@@ -235,8 +245,10 @@ impl Tree {
                 .unwrap()
                 .extend(first..next);
             let mut id = parent;
+            let mut mark = true;
             loop {
-                dirty.insert(id);
+                // An already marked directory has all its ancestors marked too.
+                mark = mark && dirty.insert(id);
                 let n = &mut self.nodes[id];
                 n.bytes = n.bytes.saturating_add(bytes);
                 n.files += files;

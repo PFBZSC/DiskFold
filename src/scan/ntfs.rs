@@ -1,6 +1,6 @@
 //! Read-only NTFS fast path. Read the data runs of $MFT in logical order,
 //! keeping only names and metadata. Never open a path obtained from the MFT.
-use super::{cancelled, Details, Node, Progress, Tree};
+use super::{cancelled, Batch, Details, Node, Progress};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -9,6 +9,7 @@ use std::{
     path::Path,
     ptr,
     sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Storage::FileSystem::{GetDriveTypeW, FILE_SHARE_READ, FILE_SHARE_WRITE},
@@ -195,6 +196,11 @@ fn extents(first: &mut [u8], data: &NTFS_VOLUME_DATA_BUFFER) -> io::Result<Vec<(
 struct Record {
     sequence: u16,
     directory: bool,
+    has_data: bool,
+    has_list: bool,
+    // Stable tree ID for a reachable directory. Zero denotes the root or
+    // a slot whose ancestors have not been resolved yet.
+    node: u32,
     details: Option<Details>,
     size: u64,
     child: u32,
@@ -212,6 +218,9 @@ struct Index {
     names: Vec<Name>,
     // Only non-base records need a deferred check of the base sequence number.
     extra_sizes: Vec<(u64, u64)>,
+    pending: Vec<usize>,
+    deferred: Vec<(usize, u32)>,
+    next_id: u32,
 }
 
 fn filetime(ticks: u64) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -228,6 +237,9 @@ impl Index {
             records,
             names: vec![],
             extra_sizes: vec![],
+            pending: vec![],
+            deferred: vec![],
+            next_id: 1,
         })
     }
 
@@ -255,6 +267,9 @@ impl Index {
             || wide.iter().any(|c| matches!(c, 0 | 47 | 58 | 92))
         {
             return Err(INVALID.into());
+        }
+        if slot.child == 0 && (index == ROOT || slot.node != 0) {
+            self.pending.push(index);
         }
         self.names.push(Name {
             name: OsString::from_wide(wide),
@@ -297,6 +312,7 @@ impl Index {
                         attributes,
                     });
                 }
+                0x20 if base == 0 => self.records[id].has_list = true,
                 0x30 if id != ROOT => self.add_name(file, resident(attr)?)?,
                 // Unnamed $DATA only. Logical size lives in the first extent.
                 0x80 if attr[9] == 0 => {
@@ -307,6 +323,7 @@ impl Index {
                         _ => return Err(INVALID.into()),
                     };
                     if base == 0 {
+                        self.records[id].has_data = true;
                         self.records[id].size = size;
                     } else {
                         self.extra_sizes.push((base, size));
@@ -318,56 +335,94 @@ impl Index {
         })
     }
 
-    fn build(mut self, root: &Path, progress: &Progress) -> io::Result<Tree> {
-        for (file, size) in self.extra_sizes {
-            if let Some(rec) = self.records.get_mut((file & REF_MASK) as usize) {
-                if rec.sequence == (file >> 48) as u16 {
-                    rec.size = size;
+    // Walk only new edges of reachable directories. Children of an unseen
+    // directory stay linked to its slot until it gets a stable tree ID.
+    fn publish(
+        &mut self,
+        complete: bool,
+        progress: &Progress,
+        send: &mut impl FnMut(Batch) -> bool,
+    ) -> io::Result<()> {
+        let Some(root) = self.records[ROOT].details else {
+            return if complete {
+                Err(INVALID.into())
+            } else {
+                Ok(())
+            };
+        };
+        if complete {
+            for (file, size) in self.extra_sizes.drain(..) {
+                if let Some(rec) = self.records.get_mut((file & REF_MASK) as usize) {
+                    if rec.sequence == (file >> 48) as u16 {
+                        rec.size = size;
+                    }
                 }
             }
+            for (slot, link) in self.deferred.drain(..) {
+                let head = &mut self.records[slot].child;
+                if *head == 0 {
+                    self.pending.push(slot);
+                }
+                self.names[link as usize - 1].next = std::mem::replace(head, link);
+            }
         }
-        let mut tree = Tree::empty(root);
-        tree.nodes[0].details = self.records[ROOT].details.ok_or(INVALID)?;
-        tree.nodes
-            .try_reserve_exact(self.names.len())
-            .map_err(io::Error::other)?;
-        let mut pending = vec![(ROOT, 0)];
-        while let Some((slot, parent)) = pending.pop() {
+        let mut batch = Batch {
+            root_details: Some(root),
+            capacity_hint: if self.next_id == 1 {
+                self.records.len()
+            } else {
+                0
+            },
+            ..Batch::default()
+        };
+        while let Some(slot) = self.pending.pop() {
             cancelled(progress)?;
             let seq = self.records[slot].sequence;
-            // Consume directory edges once. Unreachable subtrees (including
-            // descendants of reparse points) are never added to the tree.
+            let parent = self.records[slot].node as usize;
             let mut link = std::mem::take(&mut self.records[slot].child);
             while link != 0 {
-                let name = &mut self.names[link as usize - 1];
+                let current = link;
+                let name = &mut self.names[current as usize - 1];
                 link = name.next;
                 let index = (name.file & REF_MASK) as usize;
-                let rec = self.records.get(index).ok_or(INVALID)?;
+                let rec = self.records.get_mut(index).ok_or(INVALID)?;
+                // An extension may precede its base record or supply the
+                // unnamed data size later. Publish such files only once.
+                if !complete
+                    && (rec.details.is_none()
+                        || (!rec.directory && (!rec.has_data || rec.has_list)))
+                {
+                    self.deferred.push((slot, current));
+                    continue;
+                }
                 let Some(details) = rec.details else {
-                    tree.skipped += 1;
+                    batch.skipped += 1;
                     continue;
                 };
                 if name.parent_sequence != seq
                     || rec.sequence != (name.file >> 48) as u16
                     || details.attributes & 0x400 != 0
+                    || (rec.directory && rec.node != 0)
                 {
                     #[cfg(test)]
                     if details.attributes & 0x400 != 0 {
                         tests::REPARSE.with_borrow_mut(|paths| {
                             if let Some(paths) = paths {
-                                paths.insert(tree.path(parent).join(&name.name));
+                                paths.push((parent, name.name.clone()));
                             }
                         });
                     }
-                    tree.skipped += 1;
+                    batch.skipped += 1;
                     continue;
                 }
-                let id = tree.nodes.len();
                 if rec.directory {
-                    pending.push((index, id));
+                    rec.node = self.next_id;
+                    if rec.child != 0 {
+                        self.pending.push(index);
+                    }
                 }
-                tree.nodes[parent].children.as_mut().unwrap().push(id);
-                tree.nodes.push(Node {
+                self.next_id = self.next_id.checked_add(1).ok_or(INVALID)?;
+                batch.nodes.push(Node {
                     name: std::mem::take(&mut name.name),
                     parent,
                     details,
@@ -376,35 +431,18 @@ impl Index {
                     folders: 0,
                     children: rec.directory.then(Vec::new),
                 });
+                if batch.nodes.len() >= 32768 {
+                    cancelled(progress)?;
+                    if !send(std::mem::take(&mut batch)) {
+                        return Err(ErrorKind::Interrupted.into());
+                    }
+                }
             }
         }
-        drop(self.names);
-        drop(self.records);
-        // Every child follows its parent. One reverse pass completes totals
-        // and orders siblings without updating ancestors for every file.
-        for id in (0..tree.nodes.len()).rev() {
-            if id.is_multiple_of(4096) {
-                cancelled(progress)?;
-            }
-            if let Some(mut ids) = tree.nodes[id].children.take() {
-                tree.sort(&mut ids);
-                tree.nodes[id].children = Some(ids);
-            }
-            if id != 0 {
-                let n = &tree.nodes[id];
-                let (parent, bytes, files, folders) = (
-                    n.parent,
-                    n.bytes,
-                    n.files,
-                    n.folders + u64::from(n.children.is_some()),
-                );
-                let p = &mut tree.nodes[parent];
-                p.bytes = p.bytes.saturating_add(bytes);
-                p.files += files;
-                p.folders += folders;
-            }
+        if (complete || !batch.nodes.is_empty() || batch.skipped > 0) && !send(batch) {
+            return Err(ErrorKind::Interrupted.into());
         }
-        Ok(tree)
+        Ok(())
     }
 }
 
@@ -426,7 +464,11 @@ impl Buffer {
     }
 }
 
-pub(super) fn scan(root: &Path, drive: char, progress: &Progress) -> io::Result<Tree> {
+pub(super) fn scan(
+    drive: char,
+    progress: &Progress,
+    mut emit: impl FnMut(Batch) -> bool,
+) -> io::Result<()> {
     let open = || {
         OpenOptions::new()
             .read(true)
@@ -518,6 +560,7 @@ pub(super) fn scan(root: &Path, drive: char, progress: &Progress) -> io::Result<
         }
         drop(send);
         let mut count = 0;
+        let mut last = Instant::now();
         for batch in batches {
             cancelled(progress)?;
             let (start, mut buf, len) = batch?;
@@ -527,6 +570,10 @@ pub(super) fn scan(root: &Path, drive: char, progress: &Progress) -> io::Result<
             count += len / record;
             progress.mft_records.store(count, Relaxed);
             let _ = recycle.send(buf);
+            if last.elapsed() >= Duration::from_millis(60) {
+                index.publish(false, progress, &mut emit)?;
+                last = Instant::now();
+            }
         }
         // Dropping the sender on every exit wakes any readers awaiting a buffer.
         drop(recycle);
@@ -543,20 +590,34 @@ pub(super) fn scan(root: &Path, drive: char, progress: &Progress) -> io::Result<
     if extents(check.slice(record), &data)? != ranges {
         return Err(io::Error::other("$MFT moved during scan"));
     }
-    index.build(root, progress)
+    index.publish(true, progress, &mut emit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scan::Tree;
+    use std::collections::HashSet;
 
     thread_local! {
-        pub(super) static REPARSE: std::cell::RefCell<Option<std::collections::HashSet<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static REPARSE: std::cell::RefCell<Option<Vec<(usize, OsString)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn publish(index: &mut Index, tree: &mut Tree, complete: bool) {
+        let mut dirty = HashSet::new();
+        index
+            .publish(complete, &Progress::default(), &mut |batch| {
+                tree.append(batch, &mut dirty);
+                true
+            })
+            .unwrap();
+        tree.order_changed(&mut dirty);
     }
 
     #[test]
     fn extension_supplies_logical_size_but_named_streams_do_not() {
         let mut index = Index::new(19).unwrap();
+        let mut tree = Tree::empty(Path::new("C:\\"));
         let seq = 1 << 48;
         index
             .parse(ROOT, &mut record(3, &[(0x10, vec![0; 48])]))
@@ -567,6 +628,8 @@ mod tests {
                 &mut record(1, &[(0x10, vec![0; 48]), (0x30, name(seq + 5, "large"))]),
             )
             .unwrap();
+        publish(&mut index, &mut tree, false);
+        assert!(tree.children(0).is_empty());
         let mut extension = record(1, &[(0x80, vec![0; 48])]);
         extension[32..40].copy_from_slice(&(seq + 16).to_le_bytes());
         extension[56 + 8] = 1;
@@ -577,9 +640,7 @@ mod tests {
         extension[56 + 9] = 1;
         extension[56 + 48..56 + 56].fill(0);
         index.parse(18, &mut extension).unwrap();
-        let tree = index
-            .build(Path::new("C:\\"), &Progress::default())
-            .unwrap();
+        publish(&mut index, &mut tree, true);
         assert_eq!((tree.nodes[0].bytes, tree.nodes[0].files), (bytes, 1));
     }
 
@@ -638,6 +699,53 @@ mod tests {
     }
 
     #[test]
+    fn previews_resolve_late_parents_and_keep_ids_as_siblings_arrive() {
+        const SEQ: u64 = 1 << 48;
+        let root = Path::new("C:\\");
+        let mut tree = Tree::empty(root);
+        let mut index = Index::new(21).unwrap();
+        let info = || (0x10, vec![0; 48]);
+        let file = |parent, text, bytes| {
+            record(
+                1,
+                &[
+                    info(),
+                    (0x30, name(SEQ + parent, text)),
+                    (0x80, vec![0; bytes]),
+                ],
+            )
+        };
+        index.parse(16, &mut file(17, "first", 8)).unwrap();
+        index.parse(18, &mut file(5, "top", 12)).unwrap();
+        publish(&mut index, &mut tree, false);
+        assert_eq!(tree.nodes.len(), 1);
+        index.parse(ROOT, &mut record(3, &[info()])).unwrap();
+        publish(&mut index, &mut tree, false);
+        assert_eq!(tree.nodes[0].bytes, 12);
+        assert_eq!(tree.children(0), [1]);
+        index
+            .parse(17, &mut record(3, &[info(), (0x30, name(SEQ + 5, "dir"))]))
+            .unwrap();
+        publish(&mut index, &mut tree, false);
+        let dir = tree.directory(&root.join("dir")).unwrap();
+        let first = tree.children(dir)[0];
+        assert_eq!(tree.nodes[0].bytes, 20);
+        assert_eq!(tree.children(0), [1, dir]);
+        index.parse(19, &mut file(17, "second", 24)).unwrap();
+        publish(&mut index, &mut tree, false);
+        assert_eq!(tree.children(0), [dir, 1]);
+        assert_eq!(tree.path(first), root.join("dir/first"));
+        index.parse(20, &mut file(17, "last", 32)).unwrap();
+        publish(&mut index, &mut tree, true);
+        assert_eq!(tree.children(dir)[2], first);
+        let total = &tree.nodes[0];
+        assert_eq!(
+            (total.bytes, total.files, total.folders, tree.skipped),
+            (76, 4, 1, 0)
+        );
+    }
+
+    #[test]
     fn out_of_order_records_links_reparse_points_and_stale_names() {
         const SEQ: u64 = 1 << 48;
         let mut index = Index::new(21).unwrap();
@@ -681,7 +789,8 @@ mod tests {
             )
             .unwrap();
         let root = Path::new("C:\\");
-        let tree = index.build(root, &Progress::default()).unwrap();
+        let mut tree = Tree::empty(root);
+        publish(&mut index, &mut tree, true);
         let n = &tree.nodes[0];
         assert_eq!((n.bytes, n.files, n.folders, tree.skipped), (246, 2, 1, 2));
         let dir = tree.directory(&root.join("dir")).unwrap();
@@ -712,13 +821,25 @@ mod tests {
         let progress = Progress::default();
         REPARSE.set(Some(Default::default()));
         let start = std::time::Instant::now();
-        let fast = scan(&path, drive_root(&path).unwrap(), &progress).unwrap();
+        let mut fast = Tree::empty(&path);
+        let mut dirty = HashSet::new();
+        scan(drive_root(&path).unwrap(), &progress, |batch| {
+            fast.append(batch, &mut dirty);
+            true
+        })
+        .unwrap();
+        fast.order_changed(&mut dirty);
         println!(
             "MFT {:?} records={}",
             start.elapsed(),
             progress.mft_records.load(Relaxed)
         );
-        let excluded = REPARSE.take().unwrap();
+        let excluded: HashSet<_> = REPARSE
+            .take()
+            .unwrap()
+            .into_iter()
+            .map(|(parent, name)| fast.path(parent).join(name))
+            .collect();
         let normal = crate::scan::scan(&path, &progress).unwrap();
         for tree in [&fast, &normal] {
             let n = &tree.nodes[0];

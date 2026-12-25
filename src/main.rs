@@ -59,28 +59,29 @@ struct Job {
     interacted: bool,
 }
 
+enum Drain {
+    Reset,
+    Finished(std::io::Result<()>),
+    Pending,
+}
+
 impl Job {
-    fn drain(&mut self) -> Option<std::io::Result<()>> {
+    fn drain(&mut self) -> Drain {
         // Bound index work per turn. No metadata reads or blocking receives here.
         let begin = Instant::now();
         let mut dirty = HashSet::new();
         let result = loop {
             match self.rx.try_recv() {
                 Ok(scan::Update::Append(batch)) => self.live.append(batch, &mut dirty),
-                Ok(scan::Update::Finished(result)) => {
-                    break Some(result.map(|index| {
-                        if let Some(tree) = index {
-                            self.live = tree;
-                        }
-                    }))
-                }
-                Err(mpsc::TryRecvError::Empty) => break None,
+                Ok(scan::Update::Reset) => return Drain::Reset,
+                Ok(scan::Update::Finished(result)) => break Drain::Finished(result),
+                Err(mpsc::TryRecvError::Empty) => break Drain::Pending,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    break Some(Err(std::io::Error::other("扫描线程意外退出")))
+                    break Drain::Finished(Err(std::io::Error::other("扫描线程意外退出")))
                 }
             }
             if begin.elapsed() >= Duration::from_millis(3) {
-                break None;
+                break Drain::Pending;
             }
         };
         self.live.order_changed(&mut dirty);
@@ -128,16 +129,30 @@ impl State {
             return;
         };
         let progress = Arc::new(Progress::default());
+        let tx = self.begin_scan(ui, &path, refresh, progress.clone());
+        std::thread::spawn(move || {
+            let result = scan::run(&path, &progress, |update| tx.send(update).is_ok());
+            let _ = tx.send(scan::Update::Finished(result));
+        });
+    }
+
+    fn begin_scan(
+        &mut self,
+        ui: &AppWindow,
+        path: &Path,
+        refresh: bool,
+        progress: Arc<Progress>,
+    ) -> mpsc::SyncSender<scan::Update> {
         let (tx, rx) = mpsc::sync_channel(16);
         self.results = None;
         let previous = Box::new(std::mem::take(self));
         self.job = Some(Job {
-            progress: progress.clone(),
+            progress,
             rx,
             start: Instant::now(),
             painted: Instant::now(),
             painted_root: None,
-            live: Tree::empty(&path),
+            live: Tree::empty(path),
             previous,
             refresh,
             tree_mode: ui.get_tree_mode(),
@@ -156,12 +171,7 @@ impl State {
         ui.set_ready(false);
         self.report = format!("正在扫描 {}", path.display());
         self.navigate(ui, 0);
-        std::thread::spawn(move || {
-            let result = scan::run(&path, &progress, |batch| {
-                tx.send(scan::Update::Append(batch)).is_ok()
-            });
-            let _ = tx.send(scan::Update::Finished(result));
-        });
+        tx
     }
 
     fn stop(&mut self, ui: &AppWindow, reason: &str) {
@@ -240,27 +250,39 @@ impl State {
     fn tick(&mut self, ui: &AppWindow) {
         if let Some(job) = &mut self.job {
             match job.drain() {
-                Some(Ok(())) => self.finish(ui),
-                Some(Err(e)) => {
+                Drain::Reset => {
+                    let empty = Tree::empty(&job.live.root);
+                    let preview = std::mem::replace(&mut job.live, empty);
+                    std::thread::spawn(move || drop(preview));
+                    job.painted_root = None;
+                    job.interacted = false;
+                    self.history.clear();
+                    self.future.clear();
+                    ui.invoke_dismiss();
+                    ui.set_progress_text("正在读取目录…".into());
+                    self.navigate(ui, 0);
+                }
+                Drain::Finished(Ok(())) => self.finish(ui),
+                Drain::Finished(Err(e)) => {
                     let message = format!("扫描失败，{e}    ·    {}", job.live.root.display());
                     self.stop(ui, &message);
                     ui.set_failed(true);
                 }
-                None if job.painted.elapsed() >= Duration::from_millis(140) => {
+                Drain::Pending
+                    if job.painted.elapsed() >= Duration::from_millis(140)
+                        || (job.live.nodes[self.root].bytes > 0
+                            && job.painted_root.is_none_or(|(_, bytes, ..)| bytes == 0)) =>
+                {
                     job.painted = Instant::now();
                     let records = job.progress.mft_records.load(Relaxed);
-                    if records > 0 {
-                        let seconds = job.start.elapsed().as_secs_f32();
-                        let message = format!(
-                            "正在建立 NTFS 索引    ·    已读取 {records} 条 MFT 记录    ·    {seconds:.1} 秒"
-                        );
-                        ui.set_progress_text(message.into());
-                        return;
-                    }
+                    let count = if records > 0 {
+                        format!("已读取 {records} 条 MFT 记录")
+                    } else {
+                        format!("已扫描 {} 项", job.live.nodes.len() - 1)
+                    };
                     ui.set_progress_text(
                         format!(
-                            "已扫描 {} 项    ·    {}    ·    {:.1} 秒",
-                            job.live.nodes.len() - 1,
+                            "{count}    ·    {}    ·    {:.1} 秒",
                             size(job.live.nodes[0].bytes),
                             job.start.elapsed().as_secs_f32()
                         )
@@ -276,7 +298,7 @@ impl State {
                         self.preview_panel(ui);
                     }
                 }
-                None => {}
+                Drain::Pending => {}
             }
         }
 
@@ -948,6 +970,7 @@ mod tests {
     fn benchmark_scan() {
         let root = PathBuf::from(std::env::var_os("DISKFOLD_BENCH_ROOT").unwrap());
         let (ui, _) = test_window();
+        ui.show().unwrap();
         let runs = std::env::var("DISKFOLD_BENCH_RUNS").map_or(1, |s| s.parse::<usize>().unwrap());
         for _ in 0..runs {
             benchmark_once(&ui, root.clone());
@@ -958,10 +981,25 @@ mod tests {
         let mut state = State::default();
         let start = Instant::now();
         state.start(ui, Some(root));
+        let mut first = None;
+        let mut previews = 0;
+        let mut revision = ui.get_revision();
+        let mut peak = Duration::ZERO;
         while state.job.is_some() {
             std::thread::sleep(Duration::from_millis(20));
+            let tick = Instant::now();
             state.tick(ui);
+            peak = peak.max(tick.elapsed());
+            if state.job.is_some()
+                && ui.get_revision() != revision
+                && ui.get_blocks().row_count() > 0
+            {
+                first.get_or_insert_with(|| start.elapsed());
+                previews += 1;
+            }
+            revision = ui.get_revision();
         }
+        println!("first preview={first:?} previews={previews} max tick={peak:?}");
         println!("{}", state.report);
         let tree = state.tree.unwrap();
         let n = &tree.nodes[0];
@@ -973,6 +1011,75 @@ mod tests {
             n.bytes,
             tree.skipped
         );
+    }
+
+    #[test]
+    fn live_mft_navigation_survives_completion_and_resets_on_fallback() {
+        let (ui, _) = test_window();
+        ui.show().unwrap();
+        let root = Path::new("C:\\");
+        let mut state = State::default();
+        let progress = Arc::new(Progress::default());
+        progress.mft_records.store(4096, Relaxed);
+        let tx = state.begin_scan(&ui, root, false, progress);
+        let tree = &mut state.job.as_mut().unwrap().live;
+        tree.nodes[0].bytes = 64;
+        tree.nodes[0].files = 1;
+        tree.nodes[0].folders = 1;
+        tree.nodes[0].children = Some(vec![1]);
+        tree.nodes.push(scan::Node {
+            details: Default::default(),
+            name: "dir".into(),
+            parent: 0,
+            bytes: 64,
+            files: 1,
+            folders: 0,
+            children: Some(vec![2]),
+        });
+        tree.nodes.push(scan::Node {
+            details: Default::default(),
+            name: "file".into(),
+            parent: 1,
+            bytes: 64,
+            files: 1,
+            folders: 0,
+            children: None,
+        });
+        state.tick(&ui);
+        assert!(ui.get_progress_text().contains("MFT"));
+        assert!(ui.get_blocks().row_count() > 0);
+        assert_eq!(ui.get_rows().row_count(), 1);
+        state.open(&ui, 1);
+        state.select(&ui, 2);
+        tx.send(scan::Update::Finished(Ok(()))).unwrap();
+        state.tick(&ui);
+        assert_eq!((state.root, ui.get_selected()), (1, 2));
+        let previous = state.tree.clone().unwrap();
+        let progress = Arc::new(Progress::default());
+        let tx = state.begin_scan(&ui, root, true, progress.clone());
+        let tree = &mut state.job.as_mut().unwrap().live;
+        tree.nodes[0].children = Some(vec![1]);
+        tree.nodes.push(scan::Node {
+            details: Default::default(),
+            name: "other".into(),
+            parent: 0,
+            bytes: 0,
+            files: 0,
+            folders: 0,
+            children: Some(vec![]),
+        });
+        state.open(&ui, 1);
+        tx.send(scan::Update::Reset).unwrap();
+        state.tick(&ui);
+        assert_eq!((state.root, ui.get_selected()), (0, 0));
+        assert!(!ui.get_can_back() && !ui.get_can_up());
+        assert_eq!(state.active().unwrap().nodes.len(), 1);
+        assert_eq!(ui.get_blocks().row_count(), 0);
+        assert_eq!(ui.get_rows().row_count(), 0);
+        state.stop(&ui, "停止");
+        assert!(progress.cancel.load(Relaxed));
+        assert_eq!(state.root, 1);
+        assert!(Arc::ptr_eq(&previous, state.tree.as_ref().unwrap()));
     }
 
     #[test]
