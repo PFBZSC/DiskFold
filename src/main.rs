@@ -395,7 +395,7 @@ impl State {
 
     #[cfg(windows)]
     fn poll_changes(&mut self, ui: &AppWindow) {
-        let (Some(watch), Some(shared)) = (&self.watch, self.tree.clone()) else {
+        let (Some(watch), Some(mut shared)) = (&self.watch, self.tree.clone()) else {
             return;
         };
         if self
@@ -470,21 +470,16 @@ impl State {
             return;
         }
         let missed = changes.missed;
-        if missed {
-            drop(tree);
-            self.start(ui, None);
-            self.report = "检测到文件变更过多，正在重新扫描以校准结果…".into();
-            ui.set_status(self.report.as_str().into());
-            return;
-        }
-        let start = tree.nodes.len();
+        let mut start = tree.nodes.len();
         let dirty = tree.apply(changes);
         let compact = u64::try_from(tree.nodes.len()).unwrap_or(u64::MAX)
             > (tree.nodes[0].files + tree.nodes[0].folders + 1).saturating_mul(2) + 65_536;
         drop(tree);
-        if compact {
-            self.start(ui, None);
-            return;
+        // Restarting here would replay the same gap on every scan of a busy drive.
+        const INCOMPLETE: &str = "实时更新中，部分变更未能确认，可按 F5 重新扫描";
+        if missed && self.report != INCOMPLETE {
+            self.report = INCOMPLETE.into();
+            ui.set_status(INCOMPLETE.into());
         }
         if dirty.is_empty() {
             return;
@@ -508,10 +503,41 @@ impl State {
             self.navigate(ui, id);
             return;
         }
-        if !dirty.contains(&self.root) {
+        if !compact && !dirty.contains(&self.root) {
             return;
         }
-        let selected = ui.get_selected() as usize;
+        let mut selected = ui.get_selected() as usize;
+        if compact {
+            let (dense, ids) = tree.compacted();
+            self.listing.retain(|&id| tree.present(id));
+            selected = if tree.present(selected) {
+                ids[selected]
+            } else {
+                ids[self.root]
+            };
+            drop(tree);
+            for list in [
+                &mut self.history,
+                &mut self.future,
+                &mut self.branch,
+                &mut self.listing,
+            ] {
+                for id in list {
+                    *id = ids[*id];
+                }
+            }
+            self.expanded = self.expanded.iter().map(|&id| ids[id]).collect();
+            self.root = ids[self.root];
+            start = ids[start];
+            shared = Arc::new(dense.into());
+            self.tree = Some(shared.clone());
+            ui.invoke_dismiss();
+            ui.set_directory(self.root as i32);
+            self.select(ui, selected);
+        } else {
+            drop(tree);
+        }
+        let tree = shared.read().unwrap();
         self.summary(ui, &tree);
         if tree.present(selected) {
             self.selection_details(ui, selected);
@@ -1168,7 +1194,7 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::*;
 
-    fn test_window() -> (AppWindow, Rc<std::cell::Cell<Duration>>) {
+    pub(super) fn test_window() -> (AppWindow, Rc<std::cell::Cell<Duration>>) {
         use slint::platform::{
             self,
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},

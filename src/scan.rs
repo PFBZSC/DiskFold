@@ -50,7 +50,7 @@ impl Details {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Node {
     pub details: Details,
     pub name: OsString,

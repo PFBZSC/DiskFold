@@ -68,21 +68,23 @@ impl Watch {
         let (tx, rx) = mpsc::sync_channel(4);
         let cancel = progress.clone();
         let queue = pending.clone();
+        let fixed_drive = super::ntfs::drive_root(root).is_some();
         thread::spawn(move || {
-            let _ = listen(directory, &cancel, queue, wake, ready);
+            let _ = listen(directory, fixed_drive, &cancel, queue, wake, ready);
         });
         // Start the scan only after Windows has accepted the first request.
         armed.recv().map_err(|_| io::ErrorKind::Unsupported)?;
         let root = root.to_owned();
         let cancel = progress.clone();
         thread::spawn(move || {
-            while events.recv().is_ok() {
+            let mut retry = BTreeMap::new();
+            while !retry.is_empty() || events.recv().is_ok() {
                 thread::sleep(Duration::from_millis(180));
                 if cancel.cancel.load(Relaxed) {
                     return;
                 }
                 let batch = std::mem::take(&mut *pending.lock().unwrap());
-                let changes = collect(&root, batch, &cancel);
+                let changes = collect(&root, batch, &cancel, &mut retry);
                 if (!changes.parents.is_empty() || changes.missed) && tx.send(changes).is_err() {
                     return;
                 }
@@ -100,6 +102,7 @@ impl Watch {
 
 fn listen(
     directory: File,
+    fixed_drive: bool,
     progress: &Progress,
     pending: Arc<Mutex<Pending>>,
     wake: mpsc::SyncSender<()>,
@@ -107,8 +110,9 @@ fn listen(
 ) -> io::Result<()> {
     let mut ready = Some(ready);
     let handle = directory.as_raw_handle();
-    // DWORD alignment, at most 64 KiB for network filesystems.
-    let mut buffer = vec![0u32; 16384];
+    // Allow bursts on busy system volumes. Network filesystems cap requests at 64 KiB.
+    let kib = if fixed_drive { 256 } else { 64 };
+    let mut buffer = vec![0u32; kib * 1024 / size_of::<u32>()];
     while !progress.cancel.load(Relaxed) {
         let mut op = OVERLAPPED::default();
         let mut bytes = 0;
@@ -170,6 +174,7 @@ fn listen(
 impl Pending {
     fn decode(&mut self, words: &[u32], bytes: usize) -> bool {
         let mut offset = 0;
+        let mut complete = true;
         while offset + 12 <= bytes {
             let Some(entry) = words.get(offset / 4..) else {
                 return false;
@@ -195,9 +200,9 @@ impl Pending {
                 || name.contains(&0)
                 || name.contains(&(b':' as u16))
             {
-                return false;
-            }
-            if self.paths.len() >= 65536 {
+                // A bad path doesn't invalidate the next well-framed record.
+                complete = false;
+            } else if self.paths.len() >= 65536 && !self.paths.contains_key(&relative) {
                 self.missed = true;
             } else {
                 match action {
@@ -213,7 +218,7 @@ impl Pending {
                 }
             }
             if next == 0 {
-                return true;
+                return complete;
             }
             if (next as usize) < 12 + len || !next.is_multiple_of(4) {
                 return false;
@@ -248,7 +253,21 @@ fn branch(path: &Path, meta: &fs::Metadata, progress: &Progress) -> io::Result<T
     Ok(tree)
 }
 
-fn collect(root: &Path, pending: Pending, progress: &Progress) -> Changes {
+fn collect(
+    root: &Path,
+    mut pending: Pending,
+    progress: &Progress,
+    retry: &mut BTreeMap<PathBuf, Action>,
+) -> Changes {
+    // Retry unreadable paths once on the next batch, even on an idle volume.
+    // A later remove or replace wins over any older notification.
+    let previous = std::mem::take(retry);
+    for (path, &action) in &previous {
+        let current = pending.paths.entry(path.clone()).or_insert(action);
+        if *current == Action::Modify {
+            *current = action;
+        }
+    }
     let mut changes = Changes {
         missed: pending.missed,
         ..Default::default()
@@ -269,8 +288,8 @@ fn collect(root: &Path, pending: Pending, progress: &Progress) -> Changes {
         let replacement = if action == Action::Remove {
             None
         } else {
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if is_link(&meta) => None,
+            let result = match fs::symlink_metadata(&path) {
+                Ok(meta) if is_link(&meta) => Ok(None),
                 Ok(meta) if meta.is_file() => {
                     let mut tree = Tree::empty(&path);
                     let file = &mut tree.nodes[0];
@@ -278,24 +297,22 @@ fn collect(root: &Path, pending: Pending, progress: &Progress) -> Changes {
                     file.bytes = meta.len();
                     file.files = 1;
                     file.children = None;
-                    Some(tree)
+                    Ok(Some(tree))
                 }
                 Ok(_) if action == Action::Modify => continue,
-                Ok(meta) => match branch(&path, &meta, progress) {
-                    Ok(tree) if tree.skipped == 0 => Some(tree),
-                    Ok(_) => {
-                        changes.missed = true;
-                        continue;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(_) => {
-                        changes.missed = true;
-                        continue;
-                    }
-                },
+                // Skipped children (including junctions) are normal during a scan.
+                Ok(meta) => branch(&path, &meta, progress).map(Some),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(tree) => tree,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(_) => {
-                    changes.missed = true;
+                    if previous.contains_key(&relative) {
+                        changes.missed = true;
+                    } else {
+                        retry.insert(relative, action);
+                    }
                     continue;
                 }
             }
@@ -314,7 +331,7 @@ fn collect(root: &Path, pending: Pending, progress: &Progress) -> Changes {
 
 impl Tree {
     // IDs are also held by UI callbacks. Leave removed slots empty until the
-    // next full scan so a stale click can never open an unrelated new file.
+    // next model rebuild so a stale click cannot open an unrelated new file.
     pub fn present(&self, id: usize) -> bool {
         self.nodes.get(id).is_some_and(|node| !node.name.is_empty())
     }
@@ -342,6 +359,37 @@ impl Tree {
             }
             self.nodes.push(node);
         }
+    }
+
+    // Old lazy row models may still reference the original tree. Keep their
+    // IDs valid and build a separate, dense index without touching the disk.
+    pub fn compacted(&self) -> (Self, Vec<usize>) {
+        let mut ids = Vec::with_capacity(self.nodes.len() + 1);
+        let mut count = 0;
+        for node in &self.nodes {
+            ids.push(count);
+            count += usize::from(!node.name.is_empty());
+        }
+        ids.push(count);
+        let mut nodes = Vec::with_capacity(count);
+        for node in self.nodes.iter().filter(|node| !node.name.is_empty()) {
+            let mut node = node.clone();
+            node.parent = ids[node.parent];
+            if let Some(children) = &mut node.children {
+                for child in children {
+                    *child = ids[*child];
+                }
+            }
+            nodes.push(node);
+        }
+        (
+            Self {
+                root: self.root.clone(),
+                nodes,
+                skipped: self.skipped,
+            },
+            ids,
+        )
     }
 
     pub fn apply(&mut self, changes: Changes) -> HashSet<usize> {
@@ -412,6 +460,146 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::ComponentHandle;
+
+    #[test]
+    fn repeated_gaps_keep_the_view_and_apply_other_changes() {
+        let (ui, _) = crate::tests::test_window();
+        ui.show().unwrap();
+        let root = std::env::temp_dir().join(format!("diskfold-gaps-{}", std::process::id()));
+        let dir = root.join("folder");
+        fs::create_dir_all(&dir).unwrap();
+        let progress = Arc::new(Progress::default());
+        let tree = super::super::scan(&root, &progress).unwrap();
+        let folder = tree.directory(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut state = crate::State {
+            tree: Some(Arc::new(tree.into())),
+            watch: Some(Watch {
+                progress: progress.clone(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        state.navigate(&ui, 0);
+        state.open(&ui, folder);
+        let file = PathBuf::from("folder/test.txt");
+        for (missed, size) in [(true, 10), (true, 20), (false, 30)] {
+            fs::write(root.join(&file), vec![1; size]).unwrap();
+            let batch = Pending {
+                missed,
+                paths: BTreeMap::from([(file.clone(), Action::Modify)]),
+            };
+            tx.send(collect(&root, batch, &progress, &mut BTreeMap::new()))
+                .unwrap();
+            state.tick(&ui);
+            assert!(state.job.is_none(), "{}", ui.get_status());
+            assert_eq!(state.root, folder);
+            assert_eq!(state.history, [0]);
+            assert_eq!(state.active().unwrap().nodes[folder].bytes, size as u64);
+            assert!(ui.get_status().contains("F5"));
+        }
+        fs::remove_file(root.join(file)).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn locked_directory_is_retried_once_without_discarding_siblings() {
+        let root = std::env::temp_dir().join(format!("diskfold-retry-{}", std::process::id()));
+        let dir = root.join("locked");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("child"), [1; 12]).unwrap();
+        fs::write(root.join("other"), [1; 8]).unwrap();
+        let lock = || {
+            OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&dir)
+                .unwrap()
+        };
+        let batch = || Pending {
+            paths: BTreeMap::from([
+                ("locked".into(), Action::Replace),
+                ("other".into(), Action::Modify),
+            ]),
+            ..Default::default()
+        };
+        let progress = Progress::default();
+        let mut retry = BTreeMap::new();
+        let mut tree = Tree::empty(&root);
+        let handle = lock();
+        let changes = collect(&root, batch(), &progress, &mut retry);
+        assert!(!changes.missed);
+        assert_eq!(retry.len(), 1);
+        tree.apply(changes);
+        assert_eq!(tree.nodes[0].bytes, 8);
+        drop(handle);
+        let changes = collect(&root, Pending::default(), &progress, &mut retry);
+        assert!(!changes.missed && retry.is_empty());
+        tree.apply(changes);
+        assert_eq!(tree.nodes[0].bytes, 20);
+        let handle = lock();
+        assert!(!collect(&root, batch(), &progress, &mut retry).missed);
+        assert!(collect(&root, Pending::default(), &progress, &mut retry).missed);
+        assert!(retry.is_empty());
+        drop(handle);
+        fs::remove_file(dir.join("child")).unwrap();
+        fs::remove_file(root.join("other")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_preserves_navigation_and_search_without_a_scan() {
+        let (ui, _) = crate::tests::test_window();
+        ui.show().unwrap();
+        let root = std::env::temp_dir().join(format!("diskfold-compact-{}", std::process::id()));
+        let dir = root.join("keep");
+        fs::create_dir_all(&dir).unwrap();
+        let progress = Arc::new(Progress::default());
+        let mut tree = Tree::empty(&root);
+        let mut empty = tree.nodes[0].clone();
+        empty.name.clear();
+        empty.children = None;
+        tree.nodes.resize(66_000, empty);
+        let folder = tree.nodes.len();
+        tree.attach(0, Tree::empty(&dir));
+        tree.nodes[0].folders = 1;
+        let (tx, rx) = mpsc::channel();
+        let mut state = crate::State {
+            tree: Some(Arc::new(tree.into())),
+            watch: Some(Watch {
+                progress: progress.clone(),
+                rx,
+            }),
+            ..Default::default()
+        };
+        state.navigate(&ui, 0);
+        state.open(&ui, folder);
+        ui.set_query("test".into());
+        ui.set_show_list(true);
+        fs::write(dir.join("test.txt"), [1; 30]).unwrap();
+        let batch = Pending {
+            paths: BTreeMap::from([("keep/test.txt".into(), Action::Replace)]),
+            ..Default::default()
+        };
+        tx.send(collect(&root, batch, &progress, &mut BTreeMap::new()))
+            .unwrap();
+        state.tick(&ui);
+        assert!(state.job.is_none() && state.watch.is_some());
+        assert_eq!(state.history, [0]);
+        assert_eq!(state.active().unwrap().nodes.len(), 3);
+        assert_eq!(state.active().unwrap().path(state.root), dir);
+        assert_eq!(ui.get_selected(), state.root as i32);
+        assert!(state.expanded.contains(&state.root));
+        assert_eq!(state.listing, [2]);
+        assert_eq!(state.active().unwrap().path(2), dir.join("test.txt"));
+        fs::remove_file(dir.join("test.txt")).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn batched_deletions_reduce_totals_in_steps_and_match_a_rescan() {
@@ -465,5 +653,8 @@ mod tests {
         assert!(!pending.decode(&[0, 1, 30], 12));
         assert!(!pending.decode(&[0, 1, 4, 0x002e002e], 16));
         assert!(pending.paths.is_empty());
+        assert!(!pending.decode(&[16, 1, 4, 0x002e002e, 0, 1, 2, 0x0061], 32));
+        assert_eq!(pending.paths.len(), 1);
+        assert!(pending.paths.contains_key(Path::new("a")));
     }
 }
