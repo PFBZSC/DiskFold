@@ -75,6 +75,8 @@ export component ScrollRail inherits Rectangle {
 }
 
 export global Glyph {
+    out property <string> shield: "M10 1.7 Q13.5 4 17 4.3 V9 Q17 15 10 18.5 Q3 15 3 9 V4.3 Q6.5 4 10 1.7 Z";
+    out property <string> shield-check: shield + " M6.8 9.5 L9 11.7 L13.5 7.2";
     out property <string> forward: "M8 4 L14 10 L8 16";
     out property <string> down: "M4 7 L10 13 L16 7";
     out property <string> home: "M2 9 L10 2 L18 9 M4 8 V17 H8 V12 H12 V17 H16 V8";
@@ -126,6 +128,7 @@ export component Label inherits Text {
 }
 
 export component Action inherits Rectangle {
+    out property <bool> hovered: hit.has-hover;
     in property <string> label;
     in property <string> glyph;
     in property <bool> active: true;

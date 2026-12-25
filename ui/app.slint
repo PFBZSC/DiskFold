@@ -25,12 +25,35 @@ export component AppWindow inherits Window {
     private property <bool> sidebar: true;
     private property <bool> confirming;
     private property <bool> about;
+    in property <bool> permissions-enabled;
+    in property <bool> elevated;
+    in property <bool> suggest-admin;
+    in property <bool> always-admin;
+    out property <bool> permission-menu;
+    private property <bool> over-shield;
+    private property <bool> shield-tip;
+    changed over-shield => {
+        root.shield-tip = false;
+        if root.over-shield { shield-delay.start(); } else { shield-delay.stop(); }
+    }
+    shield-delay := Timer { running: false; interval: 450ms; triggered => { self.stop(); root.shield-tip = root.over-shield; } }
+    out property <bool> guiding;
+    callback permission-action(string);
+    private property <duration> guide-start;
+    private property <float> guide-progress: root.guiding ? clamp((animation-tick() - root.guide-start) / 3200ms, 0, 1) : 1;
+    private property <float> pulse: root.guiding ? max(0, 1 - abs(root.guide-progress * 6 - 1)) : 0;
+    public function show-permission-guide() {
+        root.guide-start = animation-tick();
+        root.guiding = true;
+        guide-timeout.start();
+    }
+    guide-timeout := Timer { running: false; interval: 3200ms; triggered => { self.stop(); root.guiding = false; } }
     in property <string> version;
     private property <bool> menu;
     private property <length> pointer-x;
     private property <length> pointer-y;
     out property <bool> tooltip: root.warm && root.tip-index >= 0 && surface.has-hover
-        && !root.menu && !root.confirming && !root.listing && root.hovered != "";
+        && !root.menu && !root.permission-menu && !root.confirming && !root.listing && root.hovered != "";
     private property <string> tip-title;
     private property <string> tip-detail;
     private property <int> tip-index: -1;
@@ -70,6 +93,8 @@ export component AppWindow inherits Window {
         if !surface.has-hover { hint.stop(); root.warm = false; }
     }
     function dismiss() {
+        root.guiding = false;
+        root.permission-menu = false;
         root.about = false;
         root.menu = false;
         root.confirming = false;
@@ -163,7 +188,9 @@ export component AppWindow inherits Window {
     function command(action: string) {
         if address.has-focus || search-input.has-focus { shortcuts.focus(); }
         root.dismiss();
-        if action == "about" {
+        if action == "permissions" {
+            root.permission-menu = true;
+        } else if action == "about" {
             root.about = true;
         } else if action == "scan" && !root.busy {
             if root.ready { root.confirming = true; }
@@ -172,6 +199,9 @@ export component AppWindow inherits Window {
 
     shortcuts := FocusScope {
         capture-key-pressed(event) => {
+            if root.permission-menu || root.guiding {
+                if event.text == Key.Escape { root.dismiss(); return accept; }
+            }
             if root.about {
                 if event.text == Key.Escape || event.text == Key.Return { root.dismiss(); }
                 return accept;
@@ -213,10 +243,25 @@ export component AppWindow inherits Window {
         Rectangle {
             y: 0px; height: 44px; background: Ink.paper;
             WindowMoveArea {
-                x: 0px; width: parent.width - 226px;
+                x: 0px; width: parent.width - (root.permissions-enabled ? 262px : 226px);
                 Image { x: 17px; y: 10px; width: 24px; height: 24px; source: @image-url("mark.svg"); }
                 Text { x: 50px; text: "DiskFold"; font-family: "Segoe UI"; font-size: 15px; font-weight: 700; color: Ink.text; vertical-alignment: center; }
                 TouchArea { double-clicked => {root.maximized = !root.maximized;} }
+            }
+            if root.guiding: Rectangle {
+                width: 32px + 10px * root.pulse; height: self.width;
+                x: parent.width - 242px - self.width / 2; y: 22px - self.height / 2;
+                border-radius: self.width / 2; background: Ink.chosen;
+                border-width: 1px; border-color: Ink.blue; opacity: 0.48 + 0.52 * root.pulse;
+            }
+            if root.permissions-enabled: Action {
+                x: parent.width - 258px; y: 6px; icon-only: true;
+                changed hovered => { root.over-shield = self.hovered; }
+                glyph: root.elevated ? Glyph.shield-check : Glyph.shield;
+                ink: root.elevated || root.guiding ? Ink.blue : Ink.text;
+                selected: root.permission-menu;
+                label: root.elevated ? "运行权限，当前为管理员" : "运行权限，当前为普通权限";
+                tapped => { root.command("permissions"); }
             }
             Action { x: parent.width - 222px; y: 6px; glyph: Glyph.info;
                 icon-only: true; label: "关于 DiskFold (F1)"; tapped => {root.command("about");} }
@@ -462,6 +507,8 @@ export component AppWindow inherits Window {
         if root.welcome: StartPage {
             y: 103px; height: parent.height - 136px;
             drives: root.drives;
+            suggest-admin: root.permissions-enabled && root.suggest-admin && !root.elevated;
+            permission-action(action) => { root.permission-action(action); }
             choose => {root.command("choose");}
             scan(path) => {root.scan-path(path);}
         }
@@ -500,6 +547,58 @@ export component AppWindow inherits Window {
                         clicked => { root.menu = false; if i == 0 { root.open(root.menu-id); }
                             else { root.external(i == 1 ? "reveal" : "copy",root.menu-id); } }
                     }
+                }
+            }
+        }
+        if root.shield-tip && !root.guiding && !root.permission-menu && !root.about && !root.confirming: Rectangle {
+            x: root.width - 242px - self.width / 2; y: 47px;
+            width: 192px; height: 32px; background: Ink.base; border-radius: 7px;
+            border-width: 1px; border-color: Ink.edge; drop-shadow-blur: 10px; drop-shadow-color: #00000020;
+            Label { text: root.elevated ? "运行权限设置 · 当前为管理员" : "运行权限设置 · 当前为普通权限";
+                horizontal-alignment: center; font-size: 12px; }
+        }
+        if root.guiding: Rectangle {
+            width: 228px; height: 38px;
+            x: root.width - 242px - self.width / 2;
+            y: 50px + 7px * max(0, 1 - root.guide-progress * 12);
+            opacity: clamp(min(root.guide-progress * 15, (1 - root.guide-progress) * 9), 0, 1);
+            border-radius: 8px; background: #2165d5;
+            drop-shadow-blur: 12px; drop-shadow-color: #00000022; drop-shadow-offset-y: 3px;
+            Path { x: parent.width / 2 - 7px; y: -6px; width: 14px; height: 7px;
+                viewbox-width: 14; viewbox-height: 7; commands: "M0 7 L7 0 L14 7 Z"; fill: #2165d5; }
+            Label { text: "以后可在这里设置管理员权限"; color: white; horizontal-alignment: center; }
+        }
+        if root.permission-menu: Rectangle {
+            TouchArea { clicked => { root.dismiss(); } }
+            Rectangle {
+                width: 324px; height: root.elevated ? 147px : 197px;
+                x: root.width - 242px - self.width / 2; y: 46px;
+                background: Ink.base; border-width: 1px; border-color: Ink.edge; border-radius: 11px;
+                drop-shadow-blur: 18px; drop-shadow-offset-y: 5px; drop-shadow-color: #00000027;
+                TouchArea {}
+                Label { x: 18px; y: 14px; width: 120px; height: 24px; text: "运行权限"; font-weight: 700; font-size: 16px; }
+                Label { x: 145px; y: 14px; width: 161px; height: 24px; color: Ink.blue;
+                    horizontal-alignment: right; text: root.elevated ? "当前为管理员" : "当前为普通权限"; }
+                Label { x: 18px; y: 40px; height: 22px; color: Ink.muted; text: "管理员权限可加速 NTFS 整盘扫描。"; }
+                Rectangle { x: 18px; y: 72px; height: 1px; width: parent.width - 36px; background: Ink.edge; }
+                Action {
+                    x: 10px; y: 81px; width: parent.width - 20px; height: 34px; icon-only: true;
+                    label: "始终以管理员身份运行，" + (root.always-admin ? "已开启" : "已关闭");
+                    tapped => { root.permission-action(root.always-admin ? "disable" : "enable"); }
+                    Label { x: 8px; width: 228px; text: "始终以管理员身份运行"; font-weight: 600; }
+                    Rectangle { x: parent.width - 44px; y: 7px; width: 36px; height: 20px; border-radius: 10px;
+                        background: root.always-admin ? #2165d5 : Ink.thumb;
+                        Rectangle { x: root.always-admin ? 19px : 3px; y: 3px; width: 14px; height: 14px;
+                            border-radius: 7px; background: white; animate x {duration: 140ms; easing: ease-out;} }
+                    }
+                }
+                Label { x: 18px; y: 112px; height: 21px; font-size: 12px; color: Ink.muted;
+                    text: root.always-admin ? "下次启动时，DiskFold 将请求管理员权限。" : "下次启动时，DiskFold 不会主动请求权限。"; }
+                if !root.elevated: Action {
+                    x: 18px; y: 145px; width: parent.width - 36px; height: 34px; primary: true;
+                    active: !root.busy; glyph: Glyph.shield;
+                    label: root.busy ? "请先停止扫描" : root.ready ? "以管理员身份重启并重新扫描" : "以管理员身份重启";
+                    tapped => { root.dismiss(); root.permission-action("restart"); }
                 }
             }
         }

@@ -188,20 +188,33 @@ export struct Drive { path: string, label: string, summary: string, used: float 
 
 export component StartPage inherits Rectangle {
     in property <[Drive]> drives;
+    in property <bool> suggest-admin;
+    callback permission-action(string);
     callback choose();
     callback scan(string);
     background: Ink.base;
     Rectangle {
         width: 548px; x: (root.width - self.width) / 2;
         height: min(root.height - 32px, 134px + root.drives.length * 73px);
-        y: max(16px, (root.height - self.height) * 0.38);
+        y: max(root.suggest-admin ? 102px : 16px, (root.height - self.height) * 0.38 + (root.suggest-admin ? 36px : 0px));
+        animate y { duration: 210ms; easing: ease-out; }
+        if root.suggest-admin: Rectangle {
+            y: -94px; height: 72px; border-radius: 10px; background: Ink.chosen;
+            Icon { x: 15px; y: 24px; width: 24px; height: 24px; tint: Ink.blue; glyph: Glyph.shield; }
+            Label { x: 50px; y: 12px; height: 23px; width: 235px; font-size: 14px; font-weight: 600; text: "加速 NTFS 整盘扫描"; }
+            Label { x: 50px; y: 37px; height: 21px; width: 235px; font-size: 12px; color: Ink.muted; text: "将重启应用，今后每次启动时请求授权"; }
+            Action { x: 286px; y: 19px; width: 166px; height: 34px; label: "始终以管理员身份运行";
+                primary: true; tapped => {root.permission-action("enable-restart");} }
+            Action { x: 458px; y: 19px; width: 79px; height: 34px; label: "不再提示";
+                ink: Ink.blue; tapped => {root.permission-action("dismiss");} }
+        }
         Label { x: 0px; width: parent.width - 150px; y: 0px; height: 40px; text: "选择扫描位置"; font-size: 25px; font-weight: 700; }
         Label { x: 0px; width: parent.width - 150px; y: 44px; height: 24px; text: "选择磁盘、打开文件夹，或在上方粘贴路径"; color: Ink.muted; }
         Action { x: parent.width - 134px; y: 13px; height: 38px; width: 134px; primary: true;
             label: "选择文件夹"; glyph: Glyph.open; tapped => {root.choose();} }
         Rectangle { y: 89px; height: 1px; background: Ink.edge; }
         drives-list := ListView {
-            x: 0px; y: 105px; height: parent.height - 105px;
+            x: 0px; y: 105px; height: min(parent.height, root.height - parent.y - 12px) - 105px;
             width: parent.width - (root.drives.length * 73px > self.height ? 14px : 0px);
             horizontal-scrollbar-policy: always-off; vertical-scrollbar-policy: always-off;
             for drive in root.drives: Rectangle {

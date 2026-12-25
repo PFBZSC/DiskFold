@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod drives;
+mod permissions;
 mod scan;
 mod theme;
 mod treemap;
@@ -688,8 +689,87 @@ fn install_hit_test(ui: &AppWindow) {
     });
 }
 
+fn permission_status(err: &std::io::Error) -> slint::SharedString {
+    if err.raw_os_error() == Some(1223) {
+        "已取消授权，继续以普通权限运行".into()
+    } else {
+        format!("无法以管理员身份启动，继续以普通权限运行（{err}）").into()
+    }
+}
+
+fn install_permissions(
+    ui: &AppWindow,
+    pref: permissions::Preference,
+    elevated: bool,
+    preference: Option<PathBuf>,
+    relaunch: impl Fn(Option<&Path>) -> std::io::Result<()> + 'static,
+) {
+    use permissions::Preference;
+    ui.set_permissions_enabled(cfg!(windows));
+    ui.set_elevated(elevated);
+    ui.set_always_admin(pref == Preference::Always);
+    ui.set_suggest_admin(pref == Preference::Ask);
+    let weak = ui.as_weak();
+    ui.on_permission_action(move |action| {
+        let Some(ui) = weak.upgrade() else { return };
+        let path = preference.as_deref();
+        let restart = matches!(action.as_str(), "restart" | "enable-restart");
+        if restart && (ui.get_busy() || elevated) {
+            return;
+        }
+        let previous = Preference::load(path);
+        let next = match action.as_str() {
+            "dismiss" | "disable" => Preference::Dismissed,
+            "enable" | "enable-restart" => Preference::Always,
+            "restart" => previous,
+            _ => return,
+        };
+        if next != previous && next.save(path).is_err() {
+            ui.set_status("无法保存启动偏好，请检查本地应用数据目录的写入权限".into());
+            return;
+        }
+        if restart {
+            let target = ui
+                .get_ready()
+                .then(|| PathBuf::from(ui.get_scan_root().as_str()));
+            match relaunch(target.as_deref()) {
+                Ok(()) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(err) => {
+                    if next != previous && previous.save(path).is_err() {
+                        ui.set_always_admin(true);
+                        ui.set_suggest_admin(false);
+                        ui.set_status("重启未完成，无法还原启动偏好。请点击盾牌检查设置".into());
+                    } else {
+                        ui.set_status(permission_status(&err));
+                    }
+                }
+            }
+            return;
+        }
+        ui.set_always_admin(next == Preference::Always);
+        ui.set_suggest_admin(false);
+        if action == "dismiss" {
+            ui.invoke_show_permission_guide();
+        }
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
+    let elevated = permissions::elevated();
+    let preference = permissions::preference_path();
+    let pref = permissions::Preference::load(preference.as_deref());
+    let startup = permissions::Startup::new(std::env::args_os().skip(1), elevated, pref);
+    let mut initial_status = "选择磁盘或文件夹开始扫描".into();
+    if startup.request {
+        match permissions::restart(startup.target.as_deref()) {
+            Ok(()) => return Ok(()),
+            Err(err) => initial_status = permission_status(&err),
+        }
+    }
     let ui = AppWindow::new()?;
+    install_permissions(&ui, pref, elevated, preference, permissions::restart);
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     let preference = theme::preference_path();
     if let Some(dark) = preference.as_deref().and_then(theme::load) {
@@ -739,11 +819,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let state = Rc::new(RefCell::new(State::default()));
     install_hit_test(&ui);
     drives::load(&ui);
-    ui.set_status("选择磁盘或文件夹开始扫描".into());
-    if let Some(path) = std::env::args_os().nth(1).map(PathBuf::from) {
-        state
-            .borrow_mut()
-            .start(&ui, Some(std::path::absolute(&path).unwrap_or(path)));
+    ui.set_status(initial_status);
+    if let Some(path) = startup.target {
+        state.borrow_mut().start(&ui, Some(path));
     }
     let with_state = {
         let weak = ui.as_weak();
@@ -895,6 +973,62 @@ mod tests {
             n.bytes,
             tree.skipped
         );
+    }
+
+    #[test]
+    fn dismissing_permissions_points_to_the_reversible_titlebar_setting() {
+        use slint::platform::{self, PointerEventButton, WindowEvent};
+        let (ui, clock) = test_window();
+        use permissions::Preference;
+        let dir = std::env::temp_dir().join(format!("diskfold-ui-{}", std::process::id()));
+        let file = dir.join("permissions");
+        let saved = || Preference::load(Some(&file));
+        install_permissions(&ui, Preference::Ask, false, Some(file.clone()), |_| {
+            Err(std::io::Error::from_raw_os_error(1223))
+        });
+        ui.set_permissions_enabled(true);
+        ui.set_drives(Rc::new(slint::VecModel::from(vec![Drive::default(); 2])).into());
+        ui.show().unwrap();
+        let advance = |ms| {
+            clock.set(clock.get() + Duration::from_millis(ms));
+            platform::update_timers_and_animations();
+        };
+        let click = |x, y| {
+            let position = slint::LogicalPosition::new(x, y);
+            let button = PointerEventButton::Left;
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            advance(1);
+        };
+        advance(1);
+        advance(400);
+        click(690., 200.);
+        assert_eq!(saved(), Preference::Ask);
+        assert!(ui.get_status().starts_with("已取消授权"));
+        assert!(ui.get_suggest_admin());
+        click(816., 200.);
+        assert_eq!(saved(), Preference::Dismissed);
+        assert!(ui.get_guiding() && !ui.get_suggest_admin());
+        advance(480);
+        assert!(ui.get_guiding());
+        advance(3000);
+        assert!(!ui.get_guiding());
+        click(948., 22.);
+        assert!(ui.get_permission_menu());
+        click(1080., 144.);
+        assert!(ui.get_always_admin());
+        assert_eq!(saved(), Preference::Always);
+        click(1080., 144.);
+        assert!(!ui.get_always_admin());
+        assert_eq!(saved(), Preference::Dismissed);
+        click(150., 350.);
+        assert!(!ui.get_permission_menu());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
