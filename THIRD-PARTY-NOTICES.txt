@@ -1,4 +1,4 @@
-DiskFold 0.1.0 | Third-party notices
+DiskFold 0.2.0 | Third-party notices
 Windows x86_64-pc-windows-msvc | Cargo.lock
 
 This distribution uses Slint under GPL-3.0-only. See LICENSE.
