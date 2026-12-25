@@ -1,6 +1,7 @@
 use super::{size, treemap, AppWindow, Block, Item, Tree};
+use crate::scan::SharedTree;
 use slint::{Color, Model, ModelExt, ModelRc, VecModel};
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 fn color(rgb: u32) -> Color {
     Color::from_argb_encoded(0xff000000 | rgb)
 }
@@ -30,9 +31,10 @@ pub fn percent(share: f32) -> String {
 }
 
 // Slint requests only the visible rows, so formatted paths don't inflate the scan index.
-pub fn rows(tree: Arc<Tree>, root: usize, ids: Vec<usize>, wide: bool) -> ModelRc<Item> {
+pub fn rows(tree: SharedTree, root: usize, ids: Vec<usize>, wide: bool) -> ModelRc<Item> {
     let model = VecModel::from(ids);
     ModelRc::new(model.map(move |id| {
+        let tree = tree.read().unwrap();
         let node = &tree.nodes[id];
         let share = fraction(node.bytes, tree.nodes[root].bytes);
         Item {
@@ -169,8 +171,9 @@ pub fn outline(tree: &Tree, root: usize, open: &HashSet<usize>, sort: Sort) -> O
     rows
 }
 
-pub fn outline_model(tree: Arc<Tree>, root: usize, rows: Outline) -> ModelRc<Item> {
+pub fn outline_model(tree: SharedTree, root: usize, rows: Outline) -> ModelRc<Item> {
     ModelRc::new(VecModel::from(rows).map(move |(id, depth, expanded)| {
+        let tree = tree.read().unwrap();
         let n = &tree.nodes[id];
         let folder = n.children.is_some();
         let share = fraction(
@@ -283,7 +286,12 @@ mod tests {
         std::fs::create_dir_all(root.join("folder")).unwrap();
         std::fs::write(root.join("folder/file"), [1; 3]).unwrap();
         std::fs::write(root.join("other"), [1]).unwrap();
-        let tree = Arc::new(crate::scan::scan(&root, &Default::default()).unwrap());
+        let shared = SharedTree::new(
+            crate::scan::scan(&root, &Default::default())
+                .unwrap()
+                .into(),
+        );
+        let tree = shared.read().unwrap();
         std::fs::remove_dir_all(&root).unwrap();
         let first = tree.children(0)[0];
         let by_size = Sort {
@@ -291,7 +299,7 @@ mod tests {
             descending: true,
         };
         let folded = outline_model(
-            tree.clone(),
+            shared.clone(),
             0,
             outline(&tree, 0, &HashSet::from([0]), by_size),
         );
@@ -323,7 +331,7 @@ mod tests {
             reverse
         );
         assert_eq!(tree.children(0)[0], first);
-        let rows = outline_model(tree.clone(), 0, outline(&tree, 0, &expanded, by_size));
+        let rows = outline_model(shared.clone(), 0, outline(&tree, 0, &expanded, by_size));
         assert_eq!(rows.row_count(), 4);
         let file = rows.row_data(2).unwrap();
         assert_eq!((file.depth, file.share), (2, 1.0));

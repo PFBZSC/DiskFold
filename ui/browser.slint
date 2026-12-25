@@ -30,11 +30,10 @@ export component FileList inherits Rectangle {
     changed tree => { list.content-x = 0px; list.content-y = 0px; }
     private property <int> pending: -1;
     private property <duration> pressed-at;
+    // Background updates replace the row model. Keep the scroll position and
+    // pending double-click while the user is still browsing the same folder.
     changed items => {
-        if !root.live {
-            root.pending = -1;
-            if !root.tree { list.content-y = 0px; }
-        }
+        if root.items.length == 0 { root.pending = -1; list.content-y = 0px; }
     }
     clip: true;
     callback sort(int);

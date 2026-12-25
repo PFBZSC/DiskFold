@@ -7,7 +7,7 @@ mod theme;
 mod treemap;
 mod view;
 
-use scan::{size, Progress, Tree};
+use scan::{size, Progress, SharedTree, Tree};
 use slint::winit_030::{winit::dpi::PhysicalPosition, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode};
 use std::{
@@ -46,6 +46,8 @@ fn explorer(ui: &AppWindow, path: &Path) {
 }
 
 struct Job {
+    #[cfg(windows)]
+    watch: Option<scan::watch::Watch>,
     progress: Arc<Progress>,
     rx: mpsc::Receiver<scan::Update>,
     start: Instant,
@@ -72,6 +74,8 @@ impl Job {
         let mut dirty = HashSet::new();
         let result = loop {
             match self.rx.try_recv() {
+                #[cfg(windows)]
+                Ok(scan::Update::Watching(watch)) => self.watch = watch,
                 Ok(scan::Update::Append(batch)) => self.live.append(batch, &mut dirty),
                 Ok(scan::Update::Reset) => return Drain::Reset,
                 Ok(scan::Update::Finished(result)) => break Drain::Finished(result),
@@ -102,7 +106,12 @@ impl Drop for Search {
 
 #[derive(Default)]
 struct State {
-    tree: Option<Arc<Tree>>,
+    tree: Option<SharedTree>,
+    #[cfg(windows)]
+    watch: Option<scan::watch::Watch>,
+    #[cfg(windows)]
+    root_check: Option<Instant>,
+    listing: Vec<usize>,
     root: usize,
     history: Vec<usize>,
     job: Option<Job>,
@@ -115,9 +124,29 @@ struct State {
     pending_outline: Option<mpsc::Receiver<view::Outline>>,
 }
 
+enum Active<'a> {
+    Preview(&'a Tree),
+    Indexed(std::sync::RwLockReadGuard<'a, Tree>),
+}
+
+impl std::ops::Deref for Active<'_> {
+    type Target = Tree;
+    fn deref(&self) -> &Tree {
+        match self {
+            Self::Preview(tree) => tree,
+            Self::Indexed(tree) => tree,
+        }
+    }
+}
+
 impl State {
-    fn active(&self) -> Option<&Tree> {
-        self.job.as_ref().map(|j| &j.live).or(self.tree.as_deref())
+    fn active(&self) -> Option<Active<'_>> {
+        if let Some(job) = &self.job {
+            return Some(Active::Preview(&job.live));
+        }
+        self.tree
+            .as_ref()
+            .map(|tree| Active::Indexed(tree.read().unwrap()))
     }
 
     fn start(&mut self, ui: &AppWindow, target: Option<PathBuf>) {
@@ -125,7 +154,7 @@ impl State {
             self.stop(ui, "");
         }
         let refresh = target.is_none();
-        let Some(path) = target.or_else(|| self.tree.as_ref().map(|t| t.root.clone())) else {
+        let Some(path) = target.or_else(|| self.active().map(|t| t.root.clone())) else {
             return;
         };
         let progress = Arc::new(Progress::default());
@@ -147,6 +176,8 @@ impl State {
         self.results = None;
         let previous = Box::new(std::mem::take(self));
         self.job = Some(Job {
+            #[cfg(windows)]
+            watch: None,
             progress,
             rx,
             start: Instant::now(),
@@ -185,7 +216,7 @@ impl State {
         ui.set_ready(self.tree.is_some());
         ui.set_tree_mode(job.tree_mode);
         if let Some(tree) = &self.tree {
-            ui.set_scan_root(tree.root.display().to_string().into());
+            ui.set_scan_root(tree.read().unwrap().root.display().to_string().into());
             self.navigate(ui, self.root);
             ui.set_query(job.query);
             self.filter(ui);
@@ -213,7 +244,8 @@ impl State {
         let restore = job.refresh && !job.interacted;
         let directory = if restore {
             job.previous.tree.as_ref().map_or(0, |old| {
-                job.live.nearest_directory(&old.path(job.previous.root))
+                job.live
+                    .nearest_directory(&old.read().unwrap().path(job.previous.root))
             })
         } else {
             self.root
@@ -221,9 +253,20 @@ impl State {
         let branch = std::mem::take(&mut self.branch);
         let selected = ui.get_selected();
         let group = ui.get_show_list();
+        let listing = std::mem::take(&mut self.listing);
         let group_rows = ui.get_results();
         let title = ui.get_table_title();
-        self.tree = Some(Arc::new(job.live));
+        #[cfg(windows)]
+        {
+            self.watch = job.watch;
+            self.root_check = Some(Instant::now());
+            self.report.push_str(if self.watch.is_some() {
+                "    ·    实时更新"
+            } else {
+                "    ·    请按 F5 手动刷新"
+            });
+        }
+        self.tree = Some(Arc::new(job.live.into()));
         ui.set_ready(true);
         ui.set_busy(false);
         ui.set_tree_mode(restore && job.tree_mode);
@@ -232,6 +275,7 @@ impl State {
             ui.set_query(job.query);
             self.filter(ui);
         } else if group {
+            self.listing = listing;
             ui.set_table_title(title);
             ui.set_show_list(true);
             ui.set_results(group_rows);
@@ -302,6 +346,8 @@ impl State {
             }
         }
 
+        #[cfg(windows)]
+        self.poll_changes(ui);
         if let Some(rows) = self
             .pending_outline
             .as_ref()
@@ -326,7 +372,8 @@ impl State {
                     rx,
                 });
                 std::thread::spawn(move || {
-                    if let Some(ids) = tree.find(root, &query, &progress) {
+                    let ids = tree.read().unwrap().find(root, &query, &progress);
+                    if let Some(ids) = ids {
                         let _ = tx.send(ids);
                     }
                 });
@@ -340,21 +387,182 @@ impl State {
             self.results = None;
             if let Some(tree) = &self.tree {
                 ui.set_table_title(format!("搜索结果  ·  {} 项", ids.len()).into());
+                self.listing = ids.clone();
                 ui.set_results(rows(tree.clone(), self.root, ids, true));
             }
         }
     }
 
+    #[cfg(windows)]
+    fn poll_changes(&mut self, ui: &AppWindow) {
+        let (Some(watch), Some(shared)) = (&self.watch, self.tree.clone()) else {
+            return;
+        };
+        if self
+            .root_check
+            .is_some_and(|last| last.elapsed() >= Duration::from_millis(500))
+        {
+            self.root_check = Some(Instant::now());
+            let exists = shared.read().unwrap().root.try_exists().unwrap_or(true);
+            if !exists {
+                self.watch = None;
+                self.tree = None;
+                self.history.clear();
+                self.future.clear();
+                self.root = 0;
+                self.report = "扫描目录已移动或移除，请重新选择扫描位置".into();
+                ui.invoke_dismiss();
+                ui.set_rows(ModelRc::default());
+                ui.set_results(ModelRc::default());
+                ui.set_blocks(ModelRc::default());
+                ui.set_current_path("".into());
+                ui.set_query("".into());
+                ui.set_tree_mode(false);
+                ui.set_show_list(false);
+                ui.set_ready(false);
+                ui.set_can_back(false);
+                ui.set_can_forward(false);
+                ui.set_can_up(false);
+                ui.set_status(self.report.as_str().into());
+                return;
+            }
+        }
+        // A search or outline may still be reading the index. Its result must
+        // be installed before a newer change can invalidate the returned IDs.
+        if self.results.is_some() || self.pending_outline.is_some() {
+            return;
+        }
+        let Ok(mut tree) = shared.try_write() else {
+            return;
+        };
+        let changes = match watch.rx.try_recv() {
+            Ok(batch) => batch,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.watch = None;
+                drop(tree);
+                self.report = "实时更新已停止，请按 F5 重新扫描".into();
+                ui.set_status(self.report.as_str().into());
+                return;
+            }
+        };
+        if changes.root_missing {
+            drop(tree);
+            self.watch = None;
+            self.report = "扫描目录已移除，请重新选择扫描位置".into();
+            ui.invoke_dismiss();
+            ui.set_rows(ModelRc::default());
+            ui.set_results(ModelRc::default());
+            ui.set_blocks(ModelRc::default());
+            ui.set_current_path("".into());
+            ui.set_query("".into());
+            ui.set_tree_mode(false);
+            ui.set_show_list(false);
+            ui.set_ready(false);
+            ui.set_status(self.report.as_str().into());
+            self.tree = None;
+            self.history.clear();
+            self.future.clear();
+            self.root = 0;
+            ui.set_can_back(false);
+            ui.set_can_forward(false);
+            ui.set_can_up(false);
+            return;
+        }
+        let missed = changes.missed;
+        if missed {
+            drop(tree);
+            self.start(ui, None);
+            self.report = "检测到文件变更过多，正在重新扫描以校准结果…".into();
+            ui.set_status(self.report.as_str().into());
+            return;
+        }
+        let start = tree.nodes.len();
+        let dirty = tree.apply(changes);
+        let compact = u64::try_from(tree.nodes.len()).unwrap_or(u64::MAX)
+            > (tree.nodes[0].files + tree.nodes[0].folders + 1).saturating_mul(2) + 65_536;
+        drop(tree);
+        if compact {
+            self.start(ui, None);
+            return;
+        }
+        if dirty.is_empty() {
+            return;
+        }
+        let tree = shared.read().unwrap();
+        self.history.retain(|&id| tree.present(id));
+        self.future.retain(|&id| tree.present(id));
+        self.expanded.retain(|&id| tree.present(id));
+        self.branch.retain(|&id| tree.present(id));
+        ui.set_can_back(!self.history.is_empty());
+        ui.set_can_forward(!self.future.is_empty());
+        if !tree.present(self.root) {
+            let mut id = self.root;
+            while !tree.present(id) {
+                id = tree.nodes[id].parent;
+            }
+            if self.history.last() == Some(&id) {
+                self.history.pop();
+            }
+            drop(tree);
+            self.navigate(ui, id);
+            return;
+        }
+        if !dirty.contains(&self.root) {
+            return;
+        }
+        let selected = ui.get_selected() as usize;
+        self.summary(ui, &tree);
+        if tree.present(selected) {
+            self.selection_details(ui, selected);
+        } else {
+            self.select(ui, self.root);
+        }
+        self.map(ui);
+        if !ui.get_query().is_empty() && self.search_due.is_none() {
+            let query = ui.get_query().trim().to_lowercase();
+            self.listing.retain(|&id| tree.present(id));
+            for id in start..tree.nodes.len() {
+                if !tree.nodes[id]
+                    .name
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+                {
+                    continue;
+                }
+                let mut ancestor = tree.nodes[id].parent;
+                while ancestor != self.root && ancestor != 0 {
+                    ancestor = tree.nodes[ancestor].parent;
+                }
+                if ancestor == self.root {
+                    self.listing.push(id);
+                }
+            }
+            tree.sort(&mut self.listing);
+            ui.set_table_title(format!("搜索结果  ·  {} 项", self.listing.len()).into());
+            ui.set_results(rows(shared.clone(), self.root, self.listing.clone(), true));
+        } else if ui.get_query().is_empty() && ui.get_tree_mode() {
+            drop(tree);
+            self.outline(ui);
+        } else if ui.get_query().is_empty() && ui.get_show_list() {
+            self.listing.retain(|&id| tree.present(id));
+            ui.set_table_title(format!("小项明细  ·  {} 项", self.listing.len()).into());
+            ui.set_results(rows(shared.clone(), self.root, self.listing.clone(), true));
+        }
+    }
+
     fn map(&self, ui: &AppWindow) {
         if let Some(tree) = self.active() {
-            view::map(ui, tree, self.root, &self.branch);
+            view::map(ui, &tree, self.root, &self.branch);
         } else {
             ui.set_blocks(ModelRc::default());
         }
     }
 
     fn visit(&mut self, ui: &AppWindow, path: PathBuf) {
-        if let Some(id) = self.active().and_then(|tree| tree.directory(&path)) {
+        let target = self.active().and_then(|tree| tree.directory(&path));
+        if let Some(id) = target {
             if self.root == id {
                 self.switch(ui, false);
             } else {
@@ -370,7 +578,8 @@ impl State {
         if id >= tree.nodes.len() || ui.get_show_list() {
             return;
         }
-        let branch = focused_branch(tree, self.root, &self.branch, id, ui.get_levels() as usize);
+        let branch = focused_branch(&tree, self.root, &self.branch, id, ui.get_levels() as usize);
+        drop(tree);
         if self.branch != branch {
             self.branch = branch;
             self.map(ui);
@@ -385,7 +594,7 @@ impl State {
     }
 
     fn outline(&mut self, ui: &AppWindow) {
-        let Some(tree) = self.tree.clone() else {
+        let Some(shared) = self.tree.clone() else {
             return;
         };
         self.pending_outline = None;
@@ -394,6 +603,7 @@ impl State {
             column: ui.get_sort_column(),
             descending: ui.get_descending(),
         };
+        let tree = shared.read().unwrap();
         ui.set_table_title(tree.nodes[root].name.to_string_lossy().as_ref().into());
         if self
             .expanded
@@ -403,13 +613,16 @@ impl State {
             < 8192
         {
             let rows = view::outline(&tree, root, &self.expanded, sort);
-            ui.set_results(view::outline_model(tree, root, rows));
+            drop(tree);
+            ui.set_results(view::outline_model(shared, root, rows));
         } else {
+            drop(tree);
             let open = self.expanded.clone();
             let (tx, rx) = mpsc::channel();
             self.pending_outline = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(view::outline(&tree, root, &open, sort));
+                let outline = view::outline(&shared.read().unwrap(), root, &open, sort);
+                let _ = tx.send(outline);
             });
         }
     }
@@ -485,6 +698,17 @@ impl State {
         let node = &tree.nodes[id];
         ui.set_current_title(node.name.to_string_lossy().as_ref().into());
         ui.set_current_path(tree.path(id).display().to_string().into());
+        self.summary(ui, &tree);
+        drop(tree);
+        self.select(ui, id);
+        self.preview_panel(ui);
+        self.switch(ui, ui.get_tree_mode());
+        self.map(ui);
+    }
+
+    fn summary(&self, ui: &AppWindow, tree: &Tree) {
+        let id = self.root;
+        let node = &tree.nodes[id];
         ui.set_summary(
             format!(
                 "{}    ·    {} 个文件    ·    当前层 {} 项",
@@ -494,13 +718,9 @@ impl State {
             )
             .into(),
         );
-        if let Some(tree) = &self.tree {
-            ui.set_rows(rows(tree.clone(), id, tree.children(id).to_vec(), false));
+        if let Some(shared) = &self.tree {
+            ui.set_rows(rows(shared.clone(), id, tree.children(id).to_vec(), false));
         }
-        self.select(ui, id);
-        self.preview_panel(ui);
-        self.switch(ui, ui.get_tree_mode());
-        self.map(ui);
     }
 
     fn open(&mut self, ui: &AppWindow, id: usize) {
@@ -511,9 +731,13 @@ impl State {
         let Some(node) = tree.nodes.get(id) else {
             return;
         };
+        if node.name.is_empty() {
+            return;
+        }
         if node.children.is_none() {
             explorer(ui, &tree.path(id));
         } else if self.root != id {
+            drop(tree);
             self.history.push(self.root);
             self.future.clear();
             self.navigate(ui, id);
@@ -545,8 +769,10 @@ impl State {
         let items = if let Some(complete) = &self.tree {
             rows(complete.clone(), id, ids.to_vec(), true)
         } else {
-            view::snapshot(tree, id, ids)
+            view::snapshot(&tree, id, ids)
         };
+        let listing = ids.to_vec();
+        drop(tree);
         if let Some(job) = &mut self.job {
             job.interacted = true;
         }
@@ -556,12 +782,14 @@ impl State {
             self.switch(ui, false);
         }
         self.select(ui, id);
+        self.listing = listing;
         ui.set_show_list(true);
         ui.set_table_title(format!("小项明细  ·  {count} 项").into());
         ui.set_results(items);
     }
 
     fn filter(&mut self, ui: &AppWindow) {
+        self.listing.clear();
         self.results = None;
         self.pending_outline = None;
         self.search_due = None;
@@ -585,7 +813,7 @@ impl State {
         let Some(tree) = self.active() else {
             return;
         };
-        if id >= tree.nodes.len() {
+        if tree.nodes.get(id).is_none_or(|n| n.name.is_empty()) {
             return;
         }
         ui.set_failed(false);
@@ -1001,7 +1229,8 @@ mod tests {
         }
         println!("first preview={first:?} previews={previews} max tick={peak:?}");
         println!("{}", state.report);
-        let tree = state.tree.unwrap();
+        let shared = state.tree.unwrap();
+        let tree = shared.read().unwrap();
         let n = &tree.nodes[0];
         println!(
             "{:?} files={} folders={} bytes={} skipped={}",
@@ -1080,6 +1309,100 @@ mod tests {
         assert!(progress.cancel.load(Relaxed));
         assert_eq!(state.root, 1);
         assert!(Arc::ptr_eq(&previous, state.tree.as_ref().unwrap()));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn live_changes_follow_real_writes_moves_and_deletions() {
+        use std::fs;
+        let (ui, _) = test_window();
+        ui.show().unwrap();
+        let sandbox = std::env::temp_dir().join(format!("diskfold-watch-{}", std::process::id()));
+        fs::create_dir(&sandbox).unwrap();
+        let root = sandbox.join("root");
+        let dir = root.join("资料");
+        let nested = dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("file.txt");
+        fs::write(&file, [1; 100]).unwrap();
+        fs::write(root.join("keep"), [1; 50]).unwrap();
+        let mut state = State::default();
+        state.start(&ui, Some(root.clone()));
+        let wait = |state: &mut State, done: &dyn Fn(&State) -> bool| {
+            let start = Instant::now();
+            loop {
+                state.tick(&ui);
+                if done(state) {
+                    return start.elapsed();
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(6),
+                    "timeout: {} / {}",
+                    ui.get_status(),
+                    ui.get_summary()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let size_is = |bytes| move |state: &State| state.active().unwrap().nodes[0].bytes == bytes;
+        wait(&mut state, &|s| s.job.is_none());
+        assert!(state.watch.is_some(), "{}", ui.get_status());
+        let shared = state.tree.clone().unwrap();
+        let folder = shared.read().unwrap().directory(&dir).unwrap();
+        assert_eq!(ui.get_rows().row_data(0).unwrap().name, "资料");
+        state.select(&ui, folder);
+        fs::write(&file, [1; 10]).unwrap();
+        wait(&mut state, &size_is(60));
+        assert_eq!(ui.get_selection_size(), "10 B");
+        assert_eq!(ui.get_rows().row_data(0).unwrap().name, "keep");
+        ui.set_query("txt".into());
+        state.filter(&ui);
+        wait(&mut state, &|_| ui.get_results().row_count() == 1);
+        fs::rename(&file, nested.join("renamed.txt")).unwrap();
+        wait(&mut state, &|_| {
+            ui.get_results()
+                .row_data(0)
+                .is_some_and(|row| row.name == "renamed.txt")
+        });
+        fs::write(nested.join("two.txt"), [1; 25]).unwrap();
+        wait(&mut state, &|_| ui.get_results().row_count() == 2);
+        state.switch(&ui, true);
+        state.expanded.insert(folder);
+        state.outline(&ui);
+        fs::remove_file(nested.join("two.txt")).unwrap();
+        wait(&mut state, &size_is(60));
+        assert!(state.expanded.contains(&folder));
+        assert_eq!(ui.get_results().row_data(0).unwrap().size, "60 B");
+        state.switch(&ui, false);
+        state.open(&ui, folder);
+        let child = shared.read().unwrap().directory(&nested).unwrap();
+        state.open(&ui, child);
+        fs::remove_dir_all(&dir).unwrap();
+        let elapsed = wait(&mut state, &size_is(50));
+        println!("delete to map update: {elapsed:?}");
+        assert_eq!((state.root, ui.get_selected()), (0, 0));
+        assert_eq!(ui.get_blocks().row_count(), 1);
+        assert_eq!(ui.get_blocks().row_data(0).unwrap().name, "keep");
+        assert!(!ui.get_can_back());
+        let outside = sandbox.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("moved"), [2; 150]).unwrap();
+        fs::rename(&outside, &dir).unwrap();
+        wait(&mut state, &size_is(200));
+        assert_eq!(ui.get_rows().row_data(0).unwrap().name, "资料");
+        assert!(Arc::ptr_eq(&shared, state.tree.as_ref().unwrap()));
+        let tree = shared.read().unwrap();
+        assert_eq!((tree.nodes[0].files, tree.nodes[0].folders), (2, 1));
+        assert!(!tree.present(folder) && !tree.present(child));
+        drop(tree);
+        let moved_root = sandbox.join("renamed-root");
+        fs::rename(&root, &moved_root).unwrap();
+        wait(&mut state, &|s| s.tree.is_none());
+        assert!(!ui.get_ready());
+        assert_eq!(ui.get_blocks().row_count(), 0);
+        drop(state);
+        fs::remove_dir_all(&moved_root).unwrap();
+        fs::remove_dir_all(sandbox).unwrap();
     }
 
     #[test]

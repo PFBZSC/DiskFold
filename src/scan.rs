@@ -9,6 +9,10 @@ use std::{
 
 #[cfg(windows)]
 mod ntfs;
+#[cfg(windows)]
+pub mod watch;
+
+pub type SharedTree = std::sync::Arc<std::sync::RwLock<Tree>>;
 
 #[derive(Default)]
 pub struct Progress {
@@ -16,7 +20,7 @@ pub struct Progress {
     pub mft_records: AtomicUsize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Details {
     pub modified: Option<chrono::DateTime<chrono::Utc>>,
     pub attributes: u32,
@@ -165,6 +169,8 @@ pub struct Batch {
 }
 
 pub enum Update {
+    #[cfg(windows)]
+    Watching(Option<watch::Watch>),
     Append(Batch),
     Reset,
     Finished(io::Result<()>),
@@ -176,6 +182,10 @@ pub fn run(
     mut send: impl FnMut(Update) -> bool,
 ) -> io::Result<()> {
     cancelled(progress)?;
+    #[cfg(windows)]
+    if !send(Update::Watching(watch::Watch::start(root).ok())) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     #[cfg(windows)]
     if let Some(drive) = ntfs::drive_root(root) {
         let mut published = false;
